@@ -1,0 +1,4 @@
+# The VBA is copied and pasted from these text files.  Store them exactly as
+# they are (plain ASCII, Windows CRLF line endings), so a clone, "Download
+# ZIP" and "Download raw file" all give files that open correctly in Notepad.
+*.txt -text diff

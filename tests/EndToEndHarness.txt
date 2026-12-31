@@ -1,0 +1,72 @@
+'==============================================================================
+'  Entry points for tests/test_end_to_end.py: whole runs of the extractor,
+'  with the stand-ins of tests/fake_outlook.py (Outlook, Word and the Windows
+'  components) in mTestHooks.  The test appends this code to
+'  OutlookEmailExtractor-VBA.txt, so it can reach its Private procedures.
+'  Not needed in Outlook.
+'==============================================================================
+
+' One run, as ExportEmailsToBackup makes it once the folders are chosen.
+' Returns "OK <archived> <already there> <not archived> <.eml made>", or
+' what stopped it.
+Public Function H_Run(ByVal hooks As Object, ByVal root As String, ByVal startFolder As Object, _
+                      ByVal recurse As Boolean) As String
+    Dim errText As String
+    H_Forget
+    Set mTestHooks = hooks
+    If Not StartMacro() Then
+        H_Run = "BUSY"
+        Exit Function
+    End If
+    On Error GoTo Crashed
+    InitState
+    mTotal = CountItems(startFolder, recurse, True)
+    If BeginRun(root, True) Then
+        ProcessFolder startFolder, recurse, True
+        FinishRun
+        H_Run = "OK " & mCopied & " " & mAlready & " " & mFailedTxn & " " & mEmlMade
+    Else
+        H_Run = "NOT STARTED"
+    End If
+Finish:
+    On Error Resume Next
+    EndMacro
+    Set mTestHooks = Nothing
+    Exit Function
+Crashed:
+    errText = Err.Description
+    HandleCrash Err.Number, errText
+    H_Run = "CRASH " & errText
+    Resume Finish
+End Function
+
+' The setup check, as the first run in a backup folder makes it.
+Public Function H_SetupCheck(ByVal hooks As Object, ByVal root As String) As String
+    H_Forget
+    Set mTestHooks = hooks
+    On Error GoTo Crashed
+    InitState
+    H_SetupCheck = "OK " & SetupCheck(root, True)
+    Set mTestHooks = Nothing
+    Exit Function
+Crashed:
+    H_SetupCheck = "CRASH " & Err.Description
+    Set mTestHooks = Nothing
+End Function
+
+' What a crash forgets: Outlook starts afresh, with nothing in memory.
+Private Sub H_Forget()
+    On Error Resume Next
+    PortfolioAbort
+    Set mWord = Nothing
+    Set mExcel = Nothing
+    Set mPowerPoint = Nothing
+    Set mProgressWord = Nothing
+    Set mProgressDoc = Nothing
+    Set mRunLock = Nothing
+    Set mShell = Nothing
+    Set mFso = Nothing
+    mProgressOpen = False
+    mBusy = False
+    mNoWord = False
+End Sub

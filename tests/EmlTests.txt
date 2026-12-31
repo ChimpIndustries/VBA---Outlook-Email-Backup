@@ -1,0 +1,101 @@
+'==============================================================================
+'  Entry points for tests/test_eml.py: the .eml writer of
+'  OutlookEmailExtractor-VBA.txt (Block 8a), called from Python with many
+'  inputs and checked there against Python's own email package.  The test
+'  appends this code to OutlookEmailExtractor-VBA.txt (so it can reach the
+'  Private functions and types) and runs it in LibreOffice Basic.  Not needed
+'  in Outlook.
+'==============================================================================
+
+' The UTF-8 bytes of a text, as hex.
+Public Function E_Utf8Hex(ByVal s As String) As String
+    Dim b() As Byte, n As Long, i As Long, out As String
+    n = Utf8Encode(s, b)
+    For i = 0 To n - 1
+        out = out & Right$("0" & Hex$(b(i)), 2)
+    Next
+    E_Utf8Hex = out
+End Function
+
+' Broken UTF-16 (a surrogate without its partner) becomes U+FFFD: hex of each case.
+Public Function E_Utf8Broken() As String
+    E_Utf8Broken = E_Utf8Hex("a" & ChrW(&HD83D&)) & " " & E_Utf8Hex(ChrW(&HDE00&) & "b") & " " & _
+                   E_Utf8Hex(ChrW(&HD83D&) & ChrW(&HD83D&) & ChrW(&HDE00&))
+End Function
+
+' Base64 (MIME lines) of the bytes given as hex.
+Public Function E_Base64(ByVal hexIn As String) As String
+    Dim b() As Byte, out() As Byte, n As Long, i As Long, s As String
+    n = Len(hexIn) \ 2
+    If n > 0 Then
+        ReDim b(0 To n - 1)
+        For i = 0 To n - 1
+            b(i) = CByte("&H" & Mid$(hexIn, 2 * i + 1, 2))
+        Next
+    Else
+        ReDim b(0 To 0)
+    End If
+    n = Base64Encode(b, 0, n, out)
+    s = Space$(n)
+    For i = 0 To n - 1
+        Mid$(s, i + 1, 1) = Chr$(out(i))
+    Next
+    E_Base64 = s
+End Function
+
+Public Function E_Words(ByVal s As String) As String
+    E_Words = MimeWords(s)
+End Function
+
+Public Function E_Param(ByVal param As String, ByVal s As String) As String
+    E_Param = MimeParam(param, s)
+End Function
+
+Public Function E_Mailbox(ByVal nm As String, ByVal addr As String) As String
+    E_Mailbox = MimeMailbox(nm, addr)
+End Function
+
+Public Function E_Ids(ByVal v As String, ByVal firstOnly As Boolean) As String
+    E_Ids = MimeIdList(v, firstOnly)
+End Function
+
+Public Function E_Date(ByVal y As Long, ByVal mo As Long, ByVal d As Long, ByVal h As Long, ByVal mi As Long, _
+                       ByVal se As Long, ByVal offsetMinutes As Long) As String
+    E_Date = MimeDate(DateSerial(y, mo, d) + TimeSerial(h, mi, se), offsetMinutes)
+End Function
+
+Public Function E_NoOffset() As Long
+    E_NoOffset = NO_OFFSET
+End Function
+
+Public Function E_Plain(ByVal s As String) As Boolean
+    E_Plain = IsPlainHeaderText(s)
+End Function
+
+' Writes an .eml with WriteEmlFile.  spec: one part per line (vbLf between):
+' path <TAB> file name <TAB> content ID.  The headers are made here as
+' EmlHeaders makes them.  Returns "" or the problem.
+Public Function E_WriteEml(ByVal outPath As String, ByVal subject As String, ByVal fromName As String, _
+                           ByVal fromAddr As String, ByVal toName As String, ByVal toAddr As String, _
+                           ByVal plainText As String, ByVal htmlText As String, ByVal spec As String) As String
+    Dim parts() As EmlPart, n As Long, lines As Variant, i As Long, f As Variant, headers As String
+
+    If Len(spec) > 0 Then
+        lines = Split(spec, vbLf)
+        For i = LBound(lines) To UBound(lines)
+            f = Split(CStr(lines(i)), vbTab)
+            n = n + 1
+            ReDim Preserve parts(1 To n)
+            parts(n).Path = CStr(f(0))
+            parts(n).FileName = CStr(f(1))
+            parts(n).ContentId = CStr(f(2))
+        Next
+    End If
+    headers = "Date: " & MimeDate(DateSerial(2019, 3, 14) + TimeSerial(9, 12, 5), 60) & vbCrLf & _
+              "From: " & MimeMailbox(fromName, fromAddr) & vbCrLf & _
+              "To: " & JoinText(MimeMailbox(toName, toAddr), MimeMailbox("Second " & ChrW(233), "second@example.com"), _
+                                "," & vbCrLf & " ") & vbCrLf & _
+              "Subject: " & MimeWords(subject) & vbCrLf & _
+              "Message-ID: " & MimeIdList("abc.123@example.com", True) & vbCrLf
+    E_WriteEml = WriteEmlFile(outPath, headers, plainText, htmlText, parts, n)
+End Function

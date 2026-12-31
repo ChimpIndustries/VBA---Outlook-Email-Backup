@@ -1,0 +1,481 @@
+'==============================================================================
+'  Tests for the Outlook-independent parts of OutlookEmailExtractor-VBA.txt.
+'  tests/test_extractor_helpers.py appends this code to OutlookEmailExtractor-VBA.txt
+'  (so it can reach the Private functions and types) and runs it in
+'  LibreOffice Basic.  Not needed in Outlook.
+'==============================================================================
+
+Private tFailures As String
+Private tChecks As Long
+
+Private Sub T_Eq(ByVal label As String, ByVal actual As Variant, ByVal expected As Variant)
+    tChecks = tChecks + 1
+    If CStr(actual) <> CStr(expected) Then
+        tFailures = tFailures & label & ": got [" & CStr(actual) & "] expected [" & CStr(expected) & "]" & vbLf
+    End If
+End Sub
+
+Private Sub T_True(ByVal label As String, ByVal cond As Boolean)
+    T_Eq label, cond, True
+End Sub
+
+Public Function T_RunAll() As String
+    tFailures = ""
+    tChecks = 0
+    T_Block1Names
+    T_Block1Paths
+    T_Block1Stamps
+    T_Block2Status
+    T_Block4Router
+    T_Block4Html
+    T_Block5Validation
+    T_Block6Logging
+    T_Block7Dates
+    T_Block8Portfolios
+    T_Misc
+    If Len(tFailures) = 0 Then
+        T_RunAll = "OK " & tChecks
+    Else
+        T_RunAll = tFailures
+    End If
+End Function
+
+' Called from Python with several strings, compared there with zlib.crc32.
+Public Function T_Crc(ByVal s As String) As String
+    T_Crc = Crc32Hex(s)
+End Function
+
+'---------------------------------------------------------------- Block 1
+Private Sub T_Block1Names()
+    Dim emoji As String, r As String
+    emoji = ChrW(&HD83D&) & ChrW(&HDE00&)
+    T_Eq "colon slash", CleanFileName("Re: Budget / Q2 <draft>?", 80), "Re Budget Q2 draft"
+    T_Eq "trailing dots", CleanFileName("  ends with dots...  ", 80), "ends with dots"
+    T_Eq "reserved", CleanFileName("con", 10), "_con"
+    T_Eq "not reserved", CleanFileName("console", 10), "console"
+    T_Eq "length", CleanFileName(String$(100, "a"), 10), String$(10, "a")
+    T_Eq "half emoji", CleanFileName("abc" & emoji, 4), "abc"
+    T_Eq "whole emoji", CleanFileName("abc" & emoji, 5), "abc" & emoji
+    T_Eq "controls", CleanFileName("tab" & vbTab & "new" & vbCrLf & "line", 30), "tab new line"
+    T_Eq "unicode kept", CleanFileName("Caf" & ChrW(233) & " " & ChrW(&H4E2D&), 30), "Caf" & ChrW(233) & " " & ChrW(&H4E2D&)
+    T_Eq "quotes pipes", CleanFileName("a""b|c*d", 30), "a b c d"
+    T_Eq "only bad", CleanFileName("::??", 30), ""
+
+    T_Eq "normal", FitBaseName("2019-03-14_091205", "Ann Smith", "Re: Budget", 150), "2019-03-14_091205 - Ann Smith - Re Budget"
+    T_Eq "no sender", FitBaseName("2019-03-14_091205", "", "Hi", 150), "2019-03-14_091205 - Unknown sender - Hi"
+    T_Eq "no subject", FitBaseName("2019-03-14_091205", "Bob", "", 150), "2019-03-14_091205 - Bob - No subject"
+    r = FitBaseName("2019-03-14_091205", String$(35, "w"), String$(70, "s"), 60)
+    T_True "fits room (" & r & ")", Len(r) <= 60
+    T_True "keeps stamp", Left$(r, 17) = "2019-03-14_091205"
+    T_Eq "tiny room", FitBaseName("2019-03-14_091205", "Ann", "Hi", 25), "2019-03-14_091205"
+    T_Eq "subject capped", Len(FitBaseName("2019-03-14_091205", "A", String$(200, "x"), 500)), 17 + 3 + 1 + 3 + MAX_SUBJECT_CHARS
+
+End Sub
+
+Private Sub T_Block1Paths()
+    Dim long1 As String, r As String, parent As String, kid1 As String, kid2 As String, sib1 As String, sib2 As String
+    mRoot = "C:\Backup"
+    mFilesRoot = "C:\Backup\Email Files"
+    mFolderRoom = 0
+    ' Email Files mirrors the Outlook folders and custom subfolders under the same names
+    T_Eq "files folder", FilesFolderPath("me\Inbox"), "C:\Backup\Email Files\me\Inbox"
+    T_Eq "custom subfolders", FilesFolderPath("me@x.com\Inbox\Client A\2019 Projects"), _
+         "C:\Backup\Email Files\me@x.com\Inbox\Client A\2019 Projects"
+    long1 = "me@x.com\" & String$(70, "a") & "\" & String$(70, "b") & "\" & String$(70, "c")
+    r = FilesFolderPath(long1)
+    ' (a level beyond the room still gets a short name of its own - see below)
+    T_True "long path fits (" & Len(r) & ")", Len(r) <= MAX_TREE_DIR + SHORT_NAME_MIN + 1
+    T_True "long path fits room (" & Len(FilesFolderPath("me@x.com\" & String$(70, "a") & "\" & String$(70, "b"))) & ")", _
+           Len(FilesFolderPath("me@x.com\" & String$(70, "a") & "\" & String$(70, "b"))) <= MAX_TREE_DIR
+    T_True "long path keeps base", Left$(r, Len("C:\Backup\Email Files\me@x.com\")) = "C:\Backup\Email Files\me@x.com\"
+    T_Eq "long path keeps levels", UBound(Split(r, "\")), UBound(Split(mFilesRoot & "\" & long1, "\"))
+    T_Eq "long path always the same", r, FilesFolderPath(long1)
+    T_Eq "short path untouched", FitFolderPath("C:\B", "me\Inbox\Client A"), "C:\B\me\Inbox\Client A"
+
+    ' shortening never splits subfolders from their parent: a folder's name
+    ' depends only on the folders above it
+    parent = "me@x.com\Inbox\" & String$(40, "p")
+    kid1 = parent & "\" & String$(50, "k") & "1"
+    kid2 = parent & "\" & String$(50, "k") & "1\deeper"
+    T_Eq "parent kept", FitRelFolder(parent), parent
+    T_Eq "child under parent", Left$(FitRelFolder(kid1), Len(parent) + 1), parent & "\"
+    T_Eq "grandchild under child", Left$(FitRelFolder(kid2), Len(FitRelFolder(kid1)) + 1), FitRelFolder(kid1) & "\"
+    ' long siblings that start alike stay apart
+    sib1 = parent & "\Customer ABC Holdings International - Orders and Delivery Notes 2019 - Region North-East"
+    sib2 = parent & "\Customer ABC Holdings International - Invoices and Credit Notes 2019 - Region North-East"
+    T_True "siblings differ", FitRelFolder(sib1) <> FitRelFolder(sib2)
+    T_True "shortened has code", FitRelFolder(sib1) Like "*~[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]"
+    r = FilesFolderPath(kid1)
+    T_True "folder fits (" & Len(r) & ")", Len(r) <= MAX_TREE_DIR
+    T_True "same names", Right$(r, Len(FitRelFolder(kid1)) + 1) = "\" & FitRelFolder(kid1)
+    ' a level deeper than the room allows still gets a short name of its own,
+    ' and the email's file name still fits (MakeBaseName's own check)
+    r = FilesFolderPath(kid2)
+    T_True "deeper (" & Len(r) & ")", Len(r) <= MAX_TREE_DIR + SHORT_NAME_MIN + 1
+    T_True "file fits", Len(r) + 1 + Len(FitBaseName("2019-03-14_091205", "Ann Smith", "Budget", _
+           MAX_DIR_AND_BASE - Len(r) - 1 - Len(ATT_SUFFIX) - 5)) + Len(ATT_SUFFIX) + 5 + 30 <= MAX_PATH_CHARS
+    T_Eq "short name length", Len(ShortFolderName(String$(90, "z"), 30)), 30
+    T_Eq "short name min", Len(ShortFolderName(String$(90, "z"), 3)), 12
+    T_Eq "short name stable", ShortFolderName("Abc Def Ghi Jkl Mno Pqr", 15), ShortFolderName("Abc Def Ghi Jkl Mno Pqr", 15)
+    ' a short name is never shortened (that would only make it longer)
+    T_Eq "short kept", FitRelFolder(parent & "\" & String$(60, "k") & "\2024"), _
+         FitRelFolder(parent & "\" & String$(60, "k")) & "\2024"
+    T_Eq "room", DefaultFolderRoom(), MAX_TREE_DIR - Len("C:\Backup\Email Files") - 1
+    mFilesRoot = "C:\" & String$(140, "r")
+    T_Eq "room at least", DefaultFolderRoom(), 40
+    mFilesRoot = "C:\Backup\Email Files"
+    T_Eq "relative", RelativePath("C:\Backup\Email Files\x.pdf"), "Email Files\x.pdf"
+    T_Eq "relative other", RelativePath("D:\x.pdf"), "D:\x.pdf"
+    T_Eq "relative empty", RelativePath(""), ""
+    T_Eq "journal path", JournalFullPath("Email Files\x.pdf"), "C:\Backup\Email Files\x.pdf"
+    T_Eq "journal full path", JournalFullPath("D:\x.pdf"), "D:\x.pdf"
+    T_Eq "txn id length", Len(TransactionId("00000000ABCDEF0123456789")), 20
+    T_Eq "txn id stable", TransactionId("00000000ABCDEF"), TransactionId("00000000ABCDEF")
+    T_True "txn id differs", TransactionId("00000000ABCDEF") <> TransactionId("00000000ABCDEE")
+    T_Eq "txn id prefix", Left$(TransactionId("x"), 4), "txn_"
+End Sub
+
+Private Sub T_Block1Stamps()
+    Dim d As Date
+    d = DateSerial(2019, 3, 14) + TimeSerial(9, 7, 5)
+    T_Eq "stamp default", FormatStamp(d, TIMESTAMP_FORMAT), "2019-03-14_090705"
+    T_Eq "stamp nn", FormatStamp(d, "yyyy-mm-dd_hhnnss"), "2019-03-14_090705"
+    T_Eq "stamp mm month", FormatStamp(d, "yyyymmdd"), "20190314"
+    T_Eq "stamp mm after hh", FormatStamp(d, "hh:mm"), "09:07"
+    T_Eq "stamp yy", FormatStamp(d, "yy-mm"), "19-03"
+    T_Eq "stamp literal", FormatStamp(d, "Run yyyy"), "Run 2019"
+End Sub
+
+'---------------------------------------------------------------- Block 2
+Private Sub T_Block2Status()
+    Dim t As EmailTxn
+    ResetTransaction t
+    T_Eq "nothing", DecideStatus(t), ""
+    t.MsgFile = "x.msg"
+    T_Eq "msg only", DecideStatus(t), "OriginalOnly"
+    t.PdfFile = "x.pdf"
+    T_Eq "pdf and msg", DecideStatus(t), "Success"
+    t.AttCount = 2
+    ClearTransactionAttachments
+    mTxnAttFile(1) = "a.docx"
+    T_Eq "attachment ok", DecideStatus(t), "Success"
+    mTxnAttFailed(2) = True
+    T_Eq "attachment failed", DecideStatus(t), "Partial"
+    t.PdfFile = ""
+    T_Eq "no pdf but files", DecideStatus(t), "OriginalOnly"
+    ResetTransaction t
+    t.PdfFile = "x.pdf"
+    T_Eq "pdf without msg", DecideStatus(t), "Partial"          ' the .msg is always wanted
+End Sub
+
+'---------------------------------------------------------------- Block 4
+Private Sub T_Block4Router()
+    T_Eq "pdf", ConversionKind("PDF"), CONV_PDF
+    T_Eq "msg", ConversionKind("msg"), CONV_MSG
+    T_Eq "docx", ConversionKind("docx"), CONV_WORD
+    T_Eq "txt", ConversionKind("txt"), CONV_WORD
+    T_Eq "xlsx", ConversionKind("xlsx"), CONV_EXCEL
+    T_Eq "pptx", ConversionKind("pptx"), CONV_POWERPOINT
+    T_Eq "png kept as it is", ConversionKind("png"), CONV_NONE
+    T_Eq "jpeg kept as it is", ConversionKind("JPEG"), CONV_NONE
+    T_Eq "zip", ConversionKind("zip"), CONV_NONE
+    T_Eq "nothing", ConversionKind(""), CONV_NONE
+    T_Eq "legacy doc", ConversionKind("doc"), IIf(CONVERT_LEGACY_OFFICE_TYPES, CONV_WORD, CONV_NONE)
+    T_Eq "legacy rtf", ConversionKind("rtf"), IIf(CONVERT_LEGACY_OFFICE_TYPES, CONV_WORD, CONV_NONE)
+    T_Eq "legacy xls", ConversionKind("xls"), IIf(CONVERT_LEGACY_OFFICE_TYPES, CONV_EXCEL, CONV_NONE)
+    T_Eq "legacy ppt", ConversionKind("ppt"), IIf(CONVERT_LEGACY_OFFICE_TYPES, CONV_POWERPOINT, CONV_NONE)
+    T_Eq "password word", FailureKind(5408, "The password is incorrect."), RESULT_GIVE_UP
+    T_Eq "password excel", FailureKind(1004, "The password you supplied is not correct."), RESULT_GIVE_UP
+    T_Eq "crash", FailureKind(-2147417848, "The object invoked has disconnected from its clients."), RESULT_GIVE_UP
+    T_Eq "other", FailureKind(5792, "The file appears to be corrupted."), RESULT_FAILED
+End Sub
+
+Private Sub T_Block4Html()
+    Dim h As String, r As String
+    T_Eq "escape", HtmlEscape("<a href=""x"">&</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;"
+    T_True "remote src", HasRemoteSource("<img alt=""x"" src=""https://t.example/p.gif"">")
+    T_True "remote single", HasRemoteSource("<IMG SRC='http://t.example/p.gif'>")
+    T_True "protocol relative", HasRemoteSource("<img src=//cdn.example/p.png>")
+    T_True "unc", HasRemoteSource("<img src=""\\server\share\p.png"">")
+    T_True "file url", HasRemoteSource("<img src=""file://server/p.png"">")
+    T_True "slash src", HasRemoteSource("<img/src=""http://x/p.png"">")
+    T_True "local src", Not HasRemoteSource("<img src=""inline1.png"">")
+    T_True "data src", Not HasRemoteSource("<img src=""data:image/png;base64,AAAA"">")
+    T_True "srcset only", Not HasRemoteSource("<img srcset=""http://x/a.png 2x"" src=""inline2.png"">")
+    T_True "data-src", Not HasRemoteSource("<img data-src=""http://x/a.png"" src=""inline3.png"">")
+    T_True "url local", Not IsRemoteUrl("inline9.png") And Not IsRemoteUrl("#top") And Not IsRemoteUrl("cid:x")
+    T_True "url remote", IsRemoteUrl("HTTPS://x") And IsRemoteUrl("//x") And IsRemoteUrl("\\x\y") And IsRemoteUrl("C:\x.png")
+
+    h = "<html><head><meta http-equiv=""Content-Type"" content=""text/html; charset=windows-1252"">" & _
+        "<meta charset=""iso-8859-1""><link rel=stylesheet href=""http://x/s.css""><base href=""http://x/"">" & _
+        "<style>@import ""https://x/a.css"";" & vbLf & "td{background:url('https://x/bg.png')} p{background:url(inline9.png)}</style>" & _
+        "<script>alert(1)</script></head><body bgcolor=white background=""http://x/b.png"">" & _
+        "<p>Hi <img src=""https://track.example/open.gif"" width=1>" & _
+        "<img src=""inline1.png"" alt=""logo""><imgx>" & _
+        "<!--[if gte vml 1]><v:fill type=frame src=""https://x/v.png"" /><v:imagedata src='\\host\s\v.png'/><![endif]-->" & _
+        "<td background=//cdn.example/bg.gif width=5>cell</td>" & _
+        "<a href=""https://example.com/page"">a link</a>" & _
+        "<iframe src=""http://x/f""></iframe><scripted>text</scripted></p></body></html>"
+    r = DeclareUtf8(RemoveRemoteContent(h))
+    T_True "no tracker", InStr(1, r, "track.example", vbTextCompare) = 0
+    T_True "local image kept", InStr(r, "<img src=""inline1.png"" alt=""logo"">") > 0
+    T_True "imgx kept", InStr(r, "<imgx>") > 0
+    T_True "no script", InStr(1, r, "alert(1)") = 0
+    T_True "scripted kept", InStr(r, "<scripted>text</scripted>") > 0
+    T_True "no link", InStr(1, r, "<link", vbTextCompare) = 0
+    T_True "no base", InStr(1, r, "<base", vbTextCompare) = 0
+    T_True "no iframe", InStr(1, r, "<iframe", vbTextCompare) = 0
+    T_True "no import", InStr(1, r, "@import", vbTextCompare) = 0 And InStr(r, "a.css") = 0
+    T_True "css url blocked", InStr(r, "background:none}") > 0
+    T_True "css local kept", InStr(r, "url(inline9.png)") > 0
+    T_True "body background", InStr(r, "<body bgcolor=white background="""">") > 0
+    T_True "vml fill", InStr(r, "<v:fill type=frame src="""" />") > 0
+    T_True "vml unc", InStr(r, "<v:imagedata src=''/>") > 0
+    T_True "unquoted background", InStr(r, "<td background="""" width=5>") > 0
+    T_True "link kept", InStr(r, "<a href=""https://example.com/page"">a link</a>") > 0
+    T_True "nothing remote left", InStr(1, r, "x/", vbTextCompare) = 0 And InStr(r, "\\host") = 0 And InStr(r, "cdn.example") = 0
+    T_True "content charset", InStr(r, "content=""text/html; charset=utf-8""") > 0
+    T_True "meta charset", InStr(r, "<meta charset=""utf-8"">") > 0
+    T_True "no old charset", InStr(1, r, "1252") = 0 And InStr(1, r, "8859") = 0
+    T_True "body text kept", InStr(r, "<p>Hi ") > 0
+
+    T_Eq "unterminated", RemoveTags("a <img src=http://x", "img", True), "a <img src=http://x"
+    T_Eq "no tags", RemoveTags("plain", "img", True), "plain"
+    T_Eq "attr plain text", BlockRemoteAttributes("x < y and z > w"), "x < y and z > w"
+    T_Eq "header row empty", HeaderRow("Cc", ""), ""
+    T_True "header row escapes", InStr(HeaderRow("To", "<x@y>"), "&lt;x@y&gt;") > 0
+    T_Eq "safe ext", SafeExtension("image001.PNG"), ".png"
+    T_Eq "safe ext none", SafeExtension("noext"), ".png"
+    T_Eq "clean ext", CleanExtension("d*o?c"), ".doc"
+End Sub
+
+'---------------------------------------------------------------- Block 5
+Private Sub T_Block5Validation()
+    T_Eq "good pdf", PdfTextProblem("%PDF-1.7" & vbLf & "%xx", "xref" & vbLf & "%%EOF" & vbLf), ""
+    T_Eq "junk before header", PdfTextProblem("junk%PDF-1.4", "%%EOF"), ""
+    T_True "not pdf", Len(PdfTextProblem("<html>", "%%EOF")) > 0
+    T_True "cut short", Len(PdfTextProblem("%PDF-1.7", "stream ... no end")) > 0
+    T_Eq "bytes", BytesToText(Array(37, 80, 68, 70)), "%PDF"
+    T_Eq "no bytes", BytesToText(Empty), ""
+End Sub
+
+'---------------------------------------------------------------- Block 6
+Private Sub T_Block6Logging()
+    Dim d As Date, info As MailInfo
+    T_Eq "formula", IndexText("=SUM(A1)", 500), "'=SUM(A1)"
+    T_Eq "plus", IndexText("+1 555", 500), "'+1 555"
+    T_Eq "at", IndexText("@home", 500), "'@home"
+    T_Eq "plain", IndexText("Hello", 500), "Hello"
+    T_Eq "tabs", IndexText("a" & vbTab & "b" & vbCrLf & "c", 500), "a b  c"
+    T_Eq "cut", IndexText(String$(600, "x"), 500), String$(500, "x")
+    T_Eq "undo", FromIndexText("'=SUM(A1)"), "=SUM(A1)"
+    T_Eq "keep apostrophe", FromIndexText("'tis"), "'tis"
+    T_Eq "header cols", UBound(Split(IndexHeader(), vbTab)) + 1, INDEX_COLUMNS
+    T_Eq "header cols 16", INDEX_COLUMNS, 16
+    T_True "header ends with id", Right$(IndexHeader(), 9) = vbTab & "Entry ID"
+    T_Eq "header pdf column", Split(IndexHeader(), vbTab)(COL_PDF), "PDF File"
+    T_Eq "header msg column", Split(IndexHeader(), vbTab)(COL_MSG), "MSG File"
+    T_Eq "header copies column", Split(IndexHeader(), vbTab)(COL_ATT_PDFS), "Attachment PDFs"
+    ' an index from an earlier version (another layout) is recognised, not misread
+    T_Eq "old layout", IndexProblem("Date" & vbTab & "Snapshot PDF" & vbTab & "Entry ID"), OldLayoutText()
+    T_True "changed index", InStr(IndexProblem("Date,From"), INDEX_BACKUP_FILE) > 0
+
+    ' the event logs: one line per event, naming the email it is about
+    d = DateSerial(2026, 10, 13) + TimeSerial(20, 46, 14)
+    T_Eq "event", EventLine(d, LOG_WARN, "Attempt 1 of 3:" & vbCrLf & "Word failed", "2019-05-01 10:00, Bob"), _
+         "2026-10-13 20:46:14 | WARN  | Attempt 1 of 3: Word failed | email: 2019-05-01 10:00, Bob"
+    T_Eq "event without email", EventLine(d, LOG_INFO, "  Run started ", ""), "2026-10-13 20:46:14 | INFO  | Run started"
+    T_Eq "event error", Split(EventLine(d, LOG_ERROR, "x", ""), " | ")(1), "ERROR"
+    T_Eq "levels line up", Len(LOG_INFO) & Len(LOG_WARN) & Len(LOG_ERROR), "555"
+    info.ItemDate = DateSerial(2019, 5, 1) + TimeSerial(10, 0, 0)
+    info.FromName = "Bob Jones"
+    info.FromAddr = "bob@example.com"
+    info.Subject = "Re: plans"
+    T_Eq "email ref", EmailDescription(info, "me@example.com\Inbox"), _
+         "2019-05-01 10:00, Bob Jones <bob@example.com>, ""Re: plans"", in me@example.com\Inbox"
+    info.FromName = "bob@example.com"
+    T_Eq "email ref address once", EmailDescription(info, "x"), "2019-05-01 10:00, bob@example.com, ""Re: plans"", in x"
+    info.Subject = String$(200, "s")
+    T_True "email ref long subject", InStr(EmailDescription(info, "x"), String$(117, "s") & "...""") > 0
+    T_Eq "error code", ErrorCode(91), "91"
+    T_Eq "error code com", ErrorCode(-2147023174), "0x800706BA"
+    T_Eq "error code app", ErrorCode(ERR_APP), "0x80040300"
+
+    ' the progress window: percentage and time left
+    T_Eq "percent", PercentOf(50, 200), 25
+    T_Eq "percent unknown", PercentOf(5, 0), -1
+    T_Eq "percent done", PercentOf(300, 200), 100
+    T_Eq "eta from the average", EtaSeconds(100, 200, 100, 0), 100
+    T_Eq "eta from the recent pace", EtaSeconds(100, 200, 100, 4), 25
+    T_Eq "eta not yet", EtaSeconds(5, 200, 10, 0), -1
+    T_Eq "eta line", InStr(EtaLine(100, 200, 100, 0), "50%  -  about 1 min left  -  finish about "), 1
+    T_True "eta line so far", Right$(EtaLine(100, 200, 100, 0), 12) = "1 min so far"
+    T_Eq "eta line waiting", EtaLine(1, 200, 5, 0), "0%  -  working out how long it will take..."
+End Sub
+
+'---------------------------------------------------------------- Block 7
+Private Sub T_Block7Dates()
+    Dim d As Date
+    ' (the age limits are off in the settings)
+    T_True "in range", InDateRange(DateSerial(2001, 1, 1)) And InDateRange(Now)
+    T_True "roughly in range", InDateRangeRoughly(DateSerial(2001, 1, 1)) And InDateRangeRoughly(0)
+    T_Eq "age limits", AgeLimitText(), IIf(ONLY_OLDER_THAN_DAYS = 0 And ONLY_NEWER_THAN_DAYS = 0, _
+         "all, whatever their date", AgeLimitText())
+
+    d = DateSerial(2019, 3, 14) + TimeSerial(9, 12, 5)
+    T_Eq "iso", IsoDateTime(d), "2019-03-14 09:12:05"
+    T_Eq "parse iso", IsoDateTime(ParseIsoDateTime("2019-03-14 09:12:05")), "2019-03-14 09:12:05"
+    T_Eq "parse day", IsoDateTime(ParseIsoDateTime("2019-03-14")), "2019-03-14 00:00:00"
+    T_Eq "parse junk", CDbl(ParseIsoDateTime("not a date")), 0
+    T_Eq "file stamp", FileStamp(d), "2019-03-14 091205"
+    T_Eq "valid date", IsoDate(ValidDate(d)), "2019-03-14"
+    T_Eq "4501 is no date", CDbl(ValidDate(DateSerial(4501, 1, 1))), 0
+    T_Eq "string is no date", CDbl(ValidDate("2019-03-14")), 0
+    T_True "parse day ok", ParseIsoDay("2019/3/1", d)
+    T_Eq "parse day value", IsoDate(d), "2019-03-01"
+    T_True "bad day", Not ParseIsoDay("2019-02-30", d)
+    T_True "bad month", Not ParseIsoDay("2019-13-01", d)
+End Sub
+
+'---------------------------------------------------------------- Block 8
+Private Sub T_Block8Portfolios()
+    Dim a() As String, keys() As String, rowFiles() As Long, rowBytes() As Double, rowKey() As Double
+    Dim lineToPart() As Long, partSig() As String, partFiles() As Long, n As Long
+    T_Eq "part 1", PortfolioPartName(PF_PDF, 1), PORTFOLIO_NAME & ".pdf"
+    T_Eq "part 2", PortfolioPartName(PF_PDF, 2), PORTFOLIO_NAME & " - part 2.pdf"
+    T_Eq "eml part 1", PortfolioPartName(PF_EML, 1), PORTFOLIO_NAME & " (EML).pdf"
+    T_Eq "eml part 3", PortfolioPartName(PF_EML, 3), PORTFOLIO_NAME & " (EML) - part 3.pdf"
+    T_Eq "kind of part", PortfolioKindOf(PortfolioPartName(PF_PDF, 1)) & PortfolioKindOf(PortfolioPartName(PF_PDF, 12)) & _
+         PortfolioKindOf(PortfolioPartName(PF_EML, 1)) & PortfolioKindOf(PortfolioPartName(PF_EML, 2)) & _
+         PortfolioKindOf("Email Archive (your changes, 2019-03-14).pdf") & PortfolioKindOf("Other.pdf"), _
+         "112200"                                             ' (PF_PDF = 1, PF_EML = 2, 0 = neither)
+    T_Eq "signature", PartSignature(PF_PDF, 3, 7, 1234567, 99), "3/7/1234567/99/" & PORTFOLIO_ATTACHMENTS & "/" & _
+         IIf(PORTFOLIO_FOLDERS, "folders", "flat") & "/v2"
+    T_Eq "eml signature", PartSignature(PF_EML, 3, 7, 1234567, 99), "3/7/1234567/99/eml/" & _
+         IIf(PORTFOLIO_FOLDERS, "folders", "flat") & "/v2"
+    T_Eq "eml beside msg", EmlPathOf("Email Files\Box\Inbox\2019-03-14_091205 - Ann - Hi.msg"), _
+         "Email Files\Box\Inbox\2019-03-14_091205 - Ann - Hi.eml"
+    T_Eq "eml beside odd name", EmlPathOf("Email Files\x.MSG"), "Email Files\x.eml"
+
+    ' the emails go into parts by date, oldest first, an email never split from its
+    ' attachments; a part ends at MAX_PORTFOLIO_FILES files or MAX_PORTFOLIO_MB
+    ReDim keys(1 To 5)
+    ReDim rowFiles(1 To 8)
+    ReDim rowBytes(1 To 8)
+    ReDim rowKey(1 To 8)
+    keys(1) = "2019-01-05 00:00:00" & vbTab & "0000003"
+    keys(2) = "2019-01-01 00:00:00" & vbTab & "0000001"
+    keys(3) = "2019-01-04 00:00:00" & vbTab & "0000005"
+    keys(4) = "2019-01-02 00:00:00" & vbTab & "0000002"
+    keys(5) = "2019-01-03 00:00:00" & vbTab & "0000004"
+    rowFiles(1) = MAX_PORTFOLIO_FILES \ 2 - 1
+    rowFiles(2) = MAX_PORTFOLIO_FILES \ 2 - 1
+    rowFiles(4) = MAX_PORTFOLIO_FILES \ 2 - 1
+    rowFiles(5) = 1
+    rowFiles(3) = 1
+    rowBytes(1) = 1000
+    rowBytes(2) = 1000
+    rowBytes(4) = 1000
+    rowBytes(5) = MAX_PORTFOLIO_MB * 1048576# + 1           ' bigger than a part may be: alone in one
+    rowBytes(3) = 10
+    rowKey(1) = 1
+    rowKey(2) = 2
+    n = AssignPortfolioParts(PF_PDF, keys, 5, rowFiles, rowBytes, rowKey, lineToPart, partSig, partFiles)
+    T_Eq "parts", n, 4
+    T_Eq "rows to parts", lineToPart(1) & lineToPart(2) & lineToPart(4) & lineToPart(5) & lineToPart(3), "11234"
+    T_Eq "files per part", partFiles(1) & "," & partFiles(2) & "," & partFiles(3) & "," & partFiles(4), _
+         (MAX_PORTFOLIO_FILES \ 2 - 1) * 2 & "," & (MAX_PORTFOLIO_FILES \ 2 - 1) & ",1,1"
+    T_Eq "part signature", partSig(1), PartSignature(PF_PDF, 2, (MAX_PORTFOLIO_FILES \ 2 - 1) * 2, 2000, 3)
+    T_Eq "row with no files", lineToPart(6), 0
+
+    ' a part is known by its size and time; summer time can move the time by an hour
+    T_Eq "stamp signature", StampSignature("3/7/1/2/Both/folders/v1" & vbTab & "100" & vbTab & "2026-10-13 20:00:00"), _
+         "3/7/1/2/Both/folders/v1"
+    T_Eq "stamp signature empty", StampSignature(""), ""
+    ' a part with a file that could not be read is written again, twice at most
+    T_Eq "complete", IncompleteRuns("3/7" & vbTab & "100" & vbTab & "x", "3/7"), 0
+    T_Eq "incomplete once", IncompleteRuns("3/7/incomplete1" & vbTab & "100" & vbTab & "x", "3/7"), 1
+    T_Eq "incomplete twice", IncompleteRuns("3/7/incomplete2" & vbTab & "100" & vbTab & "x", "3/7"), 2
+    T_Eq "other emails now", IncompleteRuns("3/8/incomplete2" & vbTab & "100" & vbTab & "x", "3/7"), 0
+    T_Eq "never written", IncompleteRuns("", "3/7"), 0
+    T_True "same file", SameFileStamp("s" & vbTab & "100" & vbTab & "2026-10-13 20:00:00", _
+                                      vbTab & "100" & vbTab & "2026-10-13 20:00:01")
+    T_True "same file, summer time", SameFileStamp("s" & vbTab & "100" & vbTab & "2026-03-28 20:00:00", _
+                                                   vbTab & "100" & vbTab & "2026-03-28 21:00:00")
+    T_True "changed size", Not SameFileStamp("s" & vbTab & "100" & vbTab & "2026-10-13 20:00:00", _
+                                             vbTab & "101" & vbTab & "2026-10-13 20:00:00")
+    T_True "changed later", Not SameFileStamp("s" & vbTab & "100" & vbTab & "2026-10-13 20:00:00", _
+                                              vbTab & "100" & vbTab & "2026-10-13 20:30:00")
+    T_True "file gone", Not SameFileStamp("s" & vbTab & "100" & vbTab & "2026-10-13 20:00:00", vbTab & "-1" & vbTab)
+    T_True "never written", Not SameFileStamp("", vbTab & "100" & vbTab & "2026-10-13 20:00:00")
+
+    ' the writer: name tree keys, unique names in a folder, and folders
+    T_Eq "key", NameTreeKey(0, "a"), "FEFF0061"
+    T_Eq "key in folder", NameTreeKey(3, "a"), "FEFF003C0033003E0061"
+    T_Eq "key unicode", NameTreeKey(12, ChrW(233)), "FEFF003C00310032003E00E9"
+    Set pfUsedNames = New Collection
+    T_Eq "name", UniqueEntryName(1, "Report.pdf"), "Report.pdf"
+    T_Eq "name taken", UniqueEntryName(1, "Report.pdf"), "Report (2).pdf"
+    T_Eq "name taken any case", UniqueEntryName(1, "REPORT.PDF"), "REPORT (3).PDF"
+    T_Eq "name in another folder", UniqueEntryName(2, "Report.pdf"), "Report.pdf"
+    T_Eq "name without extension", UniqueEntryName(1, "notes"), "notes"
+    T_Eq "name without extension taken", UniqueEntryName(1, "notes"), "notes (2)"
+    T_Eq "name copy of a copy", UniqueEntryName(1, "Budget.xlsx.pdf"), "Budget.xlsx.pdf"
+    T_Eq "name copy of a copy taken", UniqueEntryName(1, "Budget.xlsx.pdf"), "Budget.xlsx (2).pdf"
+    pfFolderCount = 0
+    pfLastFolderPath = ""
+    pfLastFolderId = 0
+    Set pfFolderIds = New Collection
+    T_Eq "top level", FolderIdOf(""), 0
+    T_Eq "folder", FolderIdOf("me\Inbox"), 2
+    T_Eq "folder again", FolderIdOf("me\Inbox"), 2
+    T_Eq "folder any case", FolderIdOf("ME\INBOX"), 2
+    T_Eq "sibling", FolderIdOf("me\Sent"), 3
+    T_Eq "child", FolderIdOf("me\Inbox\Client A"), 4
+    T_Eq "empty parts ignored", FolderIdOf("\me\\Inbox\"), 2
+    T_Eq "folders made", pfFolderCount, 4
+    T_Eq "parents", pfFolderParent(1) & pfFolderParent(2) & pfFolderParent(3) & pfFolderParent(4), "0112"
+    T_Eq "folder names", pfFolderName(1) & "|" & pfFolderName(2) & "|" & pfFolderName(4), "me|Inbox|Client A"
+    T_Eq "safe folder name", FolderSafeName("Q1/Q2: plans?"), "Q1_Q2_ plans_"
+
+    ReDim a(1 To 6)
+    a(1) = "2019-05-01 x": a(2) = "2018-01-01 y": a(3) = "2019-05-01 a"
+    a(4) = "2020-12-31 z": a(5) = "2017-07-07 q": a(6) = "2018-01-01 b"
+    SortStrings a, 1, 6
+    T_Eq "sorted", Join(a, ","), "2017-07-07 q,2018-01-01 b,2018-01-01 y,2019-05-01 a,2019-05-01 x,2020-12-31 z"
+    ReDim a(1 To 3)
+    a(1) = "FEFF0061" & vbTab & "1": a(2) = "FEFF" & vbTab & "2": a(3) = "FEFF00" & vbTab & "3"
+    SortStrings a, 1, 3
+    T_Eq "shorter key first", Join(a, ","), "FEFF" & vbTab & "2,FEFF00" & vbTab & "3,FEFF0061" & vbTab & "1"
+End Sub
+
+'---------------------------------------------------------------- shared helpers
+Private Sub T_Misc()
+    ' rollback only ever touches files inside Email Files
+    T_True "inside", IsInsideFolder("C:\B\Email Files\me\x.pdf", "C:\B\Email Files")
+    T_True "inside any case", IsInsideFolder("c:\b\email files\x.pdf", "C:\B\Email Files")
+    T_True "not the folder itself", Not IsInsideFolder("C:\B\Email Files", "C:\B\Email Files")
+    T_True "not a sibling", Not IsInsideFolder("C:\B\Email Files2\x.pdf", "C:\B\Email Files")
+    T_True "not outside", Not IsInsideFolder("C:\Windows\x.dll", "C:\B\Email Files")
+    T_True "no folder", Not IsInsideFolder("C:\x.pdf", "")
+    ' a busy Word is not a closed progress window
+    T_True "busy rejected", IsBusyError(-2147418111)
+    T_True "busy retry", IsBusyError(-2147417846)
+    T_True "gone disconnected", Not IsBusyError(-2147417848)
+    T_True "gone server", Not IsBusyError(462)
+    T_True "gone other", Not IsBusyError(5)
+    T_True "seconds since", SecondsSince(Timer) >= 0 And SecondsSince(Timer) < 1
+    T_True "seconds since earlier", SecondsSince(Timer - 5) >= 4.9
+    T_Eq "join", JoinText("a", "b", "; "), "a; b"
+    T_Eq "join empty a", JoinText("", "b", "; "), "b"
+    T_Eq "join empty b", JoinText("a", "", "; "), "a"
+    T_Eq "duration s", DurationText(42), "42 s"
+    T_Eq "duration min", DurationText(600), "10 min"
+    T_Eq "duration h", DurationText(3 * 3600# + 5 * 60), "3 h 05 min"
+    T_Eq "size small", SizeText(100), "1 KB"
+    T_Eq "size kb", SizeText(12 * 1024#), "12 KB"
+    T_True "ascii", IsAsciiText("C:\Temp\x.pdf")
+    T_True "not ascii", Not IsAsciiText("C:\Temp\" & ChrW(233) & ".pdf")
+    T_True "boundary", IsTagBoundary(" ") And IsTagBoundary(">") And IsTagBoundary("/")
+    T_True "not boundary", Not IsTagBoundary("x") And Not IsTagBoundary("")
+End Sub

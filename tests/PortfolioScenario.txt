@@ -1,0 +1,133 @@
+'==============================================================================
+'  Test scenario for the PDF Portfolio writer (Block 8b).  Driven by tests/test_portfolio.py,
+'  which runs it inside LibreOffice Basic and then inspects the PDF it wrote
+'  with three independent PDF libraries.  Not needed in Outlook.
+'==============================================================================
+Option Explicit
+
+Public Function UnicodeSample() As String
+    ' e-acute, a CJK character, and an emoji (a UTF-16 surrogate pair)
+    UnicodeSample = ChrW(233) & ChrW(&H4E2D&) & ChrW(&HD83D&) & ChrW(&HDE00&)
+End Function
+
+Public Function BuildScenario(ByVal outPath As String, ByVal inDir As String, _
+                              ByVal entryCount As Long) As String
+    Dim names As Variant, exts As Variant, i As Long, k As Long
+    Dim disp As String, subj As String, d As Date, notes As String
+
+    names = Array("email.pdf", "big.bin", "empty.txt", "note.msg")
+    exts = Array("pdf", "bin", "txt", "msg")
+
+    If Not PortfolioBegin(outPath, "Inbox - 2019 ""Test"" (a\b) " & UnicodeSample()) Then
+        BuildScenario = "BEGIN FAILED: " & PortfolioLastError()
+        Exit Function
+    End If
+
+    PortfolioAddCoverLine "Email archive test"
+    PortfolioAddCoverLine "Parentheses (like these) and a back\slash must be escaped."
+    PortfolioAddCoverLine String$(30, "a") & " " & String$(40, "b") & " " & String$(50, "c") & " " & String$(60, "d")
+
+    PortfolioAddField "Date", "Date", "Date"
+    PortfolioAddField "From", "From", "Text"
+    PortfolioAddField "Subject", "Subject " & UnicodeSample(), "Text"
+    PortfolioAddField "Kind", "Type", "Text"
+    PortfolioAddField "FileName", "File name", "FileName"
+    PortfolioAddField "Size", "Size", "Size"
+    PortfolioAddField "Seq", "Order", "Number", False
+    If PortfolioAddField("Bad", "Bad", "NoSuchType") Then notes = notes & " bad field type accepted;"
+    PortfolioSortBy "Date", False
+    PortfolioSortBy "Seq", True
+
+    For i = 1 To entryCount
+        k = (i - 1) Mod 4
+        disp = "Email " & i & " " & UnicodeSample() & "." & exts(k)
+        subj = "Subject " & i & " " & UnicodeSample()
+        d = DateSerial(2019, 1, 1) + TimeSerial(9, 30, 15) + i
+        If Not PortfolioAddFile(inDir & "/" & names(k), disp, subj, d, _
+                Array("Date", d, "From", "Sender " & i, "Subject", subj, _
+                      "Kind", "Email", "Seq", i Mod 3, "NotAColumn", "ignored")) Then
+            BuildScenario = "ADD FAILED at " & i & ": " & PortfolioLastError()
+            PortfolioAbort
+            Exit Function
+        End If
+    Next
+
+    ' A missing file must be refused without damaging the portfolio.
+    If PortfolioAddFile(inDir & "/does-not-exist.pdf", "x.pdf", "", Now) Then
+        notes = notes & " missing file accepted;"
+    End If
+    ' A non-ASCII path goes through ADODB.Stream, which LibreOffice lacks:
+    ' that must also fail cleanly.
+    If PortfolioAddFile(inDir & "/" & UnicodeSample() & ".pdf", "u.pdf", "", Now) Then
+        notes = notes & " unicode path unexpectedly worked;"
+    End If
+    If PortfolioFileCount() <> entryCount Then notes = notes & " wrong file count;"
+    If PortfolioSizeBytes() <= 0 Then notes = notes & " no size;"
+
+    If Not PortfolioFinish() Then
+        BuildScenario = "FINISH FAILED: " & PortfolioLastError()
+        Exit Function
+    End If
+    BuildScenario = "OK" & notes
+End Function
+
+' Files in folders: folders made as named (without regard to capitals),
+' characters a file name cannot have replaced, names that are taken in a
+' folder made unique, and a file at the top level.
+Public Function BuildFolderScenario(ByVal outPath As String, ByVal inDir As String) As String
+    Dim notes As String, ok As Boolean, uniName As String
+
+    If Not PortfolioBegin(outPath, "Folders: test") Then
+        BuildFolderScenario = "BEGIN FAILED: " & PortfolioLastError()
+        Exit Function
+    End If
+    PortfolioAddField "Date", "Date", "Date"
+    PortfolioAddField "Kind", "Type", "Text"
+    PortfolioAddField "FileName", "File name", "FileName"
+    PortfolioSortBy "Date", False
+    uniName = "Kunden " & ChrW(&HDC) & "bersicht " & ChrW(&H4E2D&)
+    ok = PortfolioAddFile(inDir & "/email.pdf", "Report.pdf", "A", Now, Array("Kind", "Email"), "me@example.com\Inbox")
+    ok = ok And PortfolioAddFile(inDir & "/email.pdf", "Report.pdf", "B", Now, Array("Kind", "Email"), "me@example.com\Inbox")
+    ok = ok And PortfolioAddFile(inDir & "/email.pdf", "Report.pdf", "C", Now, Array("Kind", "Email"), _
+                                 "me@example.com\Inbox\Client A")
+    ok = ok And PortfolioAddFile(inDir & "/email.pdf", "report.PDF", "D", Now, Array("Kind", "Email"), _
+                                 "ME@example.com\INBOX\client a")
+    ok = ok And PortfolioAddFile(inDir & "/big.bin", "Budget " & ChrW(233) & ChrW(&H4E2D&) & ".xlsx", "E", Now, _
+                                 Array("Kind", "Attachment"), "me@example.com\Sent Items")
+    ok = ok And PortfolioAddFile(inDir & "/empty.txt", "Top level.txt", "F", Now, Array("Kind", "Note"), "")
+    ok = ok And PortfolioAddFile(inDir & "/note.msg", "note.msg", "G", Now, Array("Kind", "Email"), _
+                                 "me@example.com\Q1/Q2: plans")
+    ok = ok And PortfolioAddFile(inDir & "/empty.txt", "Notiz.txt", "H", Now, Array("Kind", "Note"), _
+                                 "me@example.com\" & uniName)
+    If Not ok Then
+        BuildFolderScenario = "ADD FAILED: " & PortfolioLastError()
+        PortfolioAbort
+        Exit Function
+    End If
+    If PortfolioFileCount() <> 8 Then notes = notes & " wrong file count;"
+    If Not PortfolioFinish() Then
+        BuildFolderScenario = "FINISH FAILED: " & PortfolioLastError()
+        Exit Function
+    End If
+    BuildFolderScenario = "OK" & notes
+End Function
+
+' PortfolioBegin must refuse output paths VBA cannot open.
+Public Function NonAsciiOutputIsRefused(ByVal dirPath As String) As String
+    If PortfolioBegin(dirPath & "/" & UnicodeSample() & ".pdf", "x") Then
+        PortfolioAbort
+        NonAsciiOutputIsRefused = "accepted"
+    Else
+        NonAsciiOutputIsRefused = "refused: " & PortfolioLastError()
+    End If
+End Function
+
+' An aborted portfolio must leave no file behind.
+Public Function AbortRemovesFile(ByVal outPath As String) As String
+    If Not PortfolioBegin(outPath, "x") Then
+        AbortRemovesFile = "BEGIN FAILED"
+        Exit Function
+    End If
+    PortfolioAbort
+    If Len(Dir$(outPath)) > 0 Then AbortRemovesFile = "file left behind" Else AbortRemovesFile = "OK"
+End Function
