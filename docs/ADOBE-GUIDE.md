@@ -43,7 +43,7 @@ Open `Email Archive.pdf` in Acrobat or Reader (the desktop apps; web browsers ca
 | To | recipients |
 | Attachments | the names of its attachments (on the email's own row) |
 | Type | *Email*, *Attachment*, *Attachment (PDF copy)*, or *Email (Outlook file)* when no PDF could be made |
-| Status | *Success*, *Partial* (an attachment or PDF copy failed) or *OriginalOnly* (no PDF of the email) |
+| Status | *Success*, *Partial* (an attachment or PDF copy failed, or the PDF shows only the email's text) or *OriginalOnly* (no PDF of the email) |
 | File name / Size | the file inside the portfolio |
 
 Cc, the sender's address and the Outlook folder are also stored but hidden at first. In the details view you can show them from the column options; in most versions you right-click a column heading.

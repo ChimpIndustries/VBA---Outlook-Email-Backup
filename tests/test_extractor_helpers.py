@@ -8,6 +8,8 @@ in LibreOffice Basic.  Loading it also proves the full module compiles.
 """
 
 import os
+import random
+import re
 import unittest
 import zlib
 
@@ -33,6 +35,56 @@ class ExtractorHelperTests(unittest.TestCase):
         # CRC-32 of the UTF-16LE bytes, exactly as zlib computes it
         for s, crc in zip(samples, crcs):
             self.assertEqual(crc, "%08X" % zlib.crc32(s.encode("utf-16-le")), repr(s))
+
+    def test_no_text_of_an_email_gets_lost(self):
+        """Random, often broken HTML: every word of the text is still there, in the
+        same order - in the simple version (which has no tags but <br>), and after
+        the clean-up of the full version."""
+        rnd = random.Random(20261231)
+        tags = ["p", "div", "table", "tr", "td", "b", "span style='color:red'", "a href=\"https://x.example/a>b\"", "li",
+                "h1", "center", "o:p", "font face=Arial", "form action=x", "textarea", "button", "head", "body"]
+
+        def page(depth=0):
+            """(html, the words in it that are text)"""
+            out, words = [], []
+            for _ in range(rnd.randint(1, 5)):
+                kind = rnd.random()
+                word = "w%dz" % rnd.randrange(10 ** 9)
+                if kind < 0.4 or depth > 5:
+                    out.append(rnd.choice(["%s", " %s ", "\r\n%s\t", "&nbsp;%s&#8217;", "%s 3 < 4 ", "\u00e9%s\u4e2d"]) % word)
+                    words.append(word)
+                elif kind < 0.5:                                      # never text
+                    out.append(rnd.choice(["<!-- %s -->", "<style>%s{a}</style>", "<script>%s</script>", "<title>%s</title>",
+                                           "<select><option>%s</select>", "<!--[if mso]><p>%s</p><![endif]-->"]) % word)
+                elif kind < 0.6:
+                    out.append(rnd.choice(["<br>", "<hr/>", "<img src='cid:x%s'>", "<input value='%s'>",
+                                           "<img src=\"http://x.example/%s.gif\">", "<![if !vml]>", "<![endif]>"])
+                               .replace("%s", word))
+                else:
+                    tag = rnd.choice(tags)
+                    inner, w = page(depth + 1)
+                    out.append("<%s>%s%s" % (tag, inner, "" if rnd.random() < 0.3 else "</%s>" % tag.split()[0]))
+                    words += w
+            return "".join(out), words
+
+        pages = [page() for _ in range(250)]
+        pages.append(("<style>w1z<p>w2z", ["w1z", "w2z"]))            # never closed: shown rather than lost
+        pages.append(("<!-- w3z <p>w4z", ["w3z", "w4z"]))
+        with LibreOfficeBasic() as lo:
+            lo.add_module("EmailExtractor", read_module(CODE) + "\r\n" +
+                          read_module(os.path.join(HERE, "ExtractorHelperTests.txt")))
+            for html, words in pages:
+                simple = lo.call("EmailExtractor", "T_Simple", html)
+                self.assertEqual(re.findall(r"w\d+z", simple), words, html)
+                self.assertEqual(re.sub(r"<br>", "", simple).count("<"), 0, simple)
+                self.assertEqual(simple.count("3 &lt; 4"), html.count("3 < 4") - sum(
+                    x.count("3 < 4") for x in re.findall(r"<!--.*?-->", html, re.S)), html)
+                clean = lo.call("EmailExtractor", "T_Clean", html)
+                left = re.findall(r"w\d+z", clean)
+                for w in words:
+                    self.assertIn(w, left, html)
+                for gone in ("<form", "<input", "<select", "<button", "<textarea", "<script", "cid:x", "http://x.example"):
+                    self.assertNotIn(gone, clean, html)
 
 
 if __name__ == "__main__":

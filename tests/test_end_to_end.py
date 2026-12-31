@@ -22,7 +22,8 @@ version (no .eml copies yet).
 
     python3 -m unittest discover -s tests -v      (from OutlookEmailExtractor/)
     E2E_CRASH_POINTS=200 python3 -m unittest ...  (more crash points; "all" crashes at every
-                                                   file operation of a run, "all:1/4" ... "all:4/4" in parts)
+                                                   file operation of a run; "all:1/4" ... "all:4/4" or
+                                                   "8:1/4" ... run them in parts)
 """
 
 import datetime as dt
@@ -50,8 +51,10 @@ COLS = ["Date", "Folder", "From", "FromAddr", "To", "Cc", "Subject", "AttNames",
 
 def program_source(path=CODE):
     code = read_module(path)
-    # no waiting between conversion attempts in the tests
-    code = code.replace("Private Const COOLDOWN_SECONDS As Long = 2", "Private Const COOLDOWN_SECONDS As Long = 0")
+    # no waiting in the tests: between conversion attempts, and for the mail server
+    for name, value in (("COOLDOWN_SECONDS", 2), ("SYNC_POLL_SECONDS", 2), ("SYNC_QUIET_SECONDS", 8)):
+        assert code.count("Private Const %s As Long = %d" % (name, value)) == 1, name
+        code = code.replace("Private Const %s As Long = %d" % (name, value), "Private Const %s As Long = 0" % name)
     # LibreOffice has no Immediate window (Debug.Print); the logs are checked instead
     assert code.count("    Debug.Print line") == 1
     code = code.replace("    Debug.Print line", "    ' Debug.Print line")
@@ -235,7 +238,28 @@ class EndToEnd(unittest.TestCase):
         self.assertIsNotNone(result, "the module did not compile, or the run crashed LibreOffice")
         self.assertEqual(sorted(run.world.unknown), [], "members the stand-ins do not have")
         self.assertEqual(run.world.violations, [], "the mailbox was changed")
+        self.check_summary(run.world)
         return result, run.world
+
+    @staticmethod
+    def summary(world):
+        """The last message of a run ("" if there was none)."""
+        return next((a for a in reversed(world.asked) if "Open the backup folder now?" in a), "")
+
+    def check_summary(self, world):
+        """How many emails there are = in the backup + outside the age limits + not in it, and why."""
+        text = self.summary(world)
+        if "Emails in the folders you chose: " not in text:
+            return
+        number = lambda label: int((re.search(re.escape(label) + r"(\d+)", text) or [0, "0"])[1])
+        found, inside = number("Emails in the folders you chose: "), number("In the backup: ")
+        outside, missing = number("Outside the age limits: "), number("NOT in the backup yet: ")
+        self.assertEqual(found, inside + outside + missing, text)
+        self.assertEqual("all of them" in text, inside == found, text)
+        if missing:
+            why = re.search(r"NOT in the backup yet: \d+ \((.*)\)", text)[1]
+            self.assertEqual(sum(int(x) for x in re.findall(r"(?:^|, )(\d+) ", why)), missing, text)
+        self.assertLess(len(text), 1000, "a message box shows about 1,000 characters")
 
     # ------------------------------------------------------------------ the checks
     def check_backup(self, mb, expected_ids, no_eml=(), deleted=(), failed_atts=(), statuses=None,
@@ -464,14 +488,14 @@ class EndToEnd(unittest.TestCase):
         self.mailbox_accounts = mb.accounts
         result, world = self.run_export(mb)
         log = list(world.op_log)
-        setting = os.environ.get("E2E_CRASH_POINTS", "8")
-        if setting.startswith("all"):                     # every file operation: "all" or "all:<shard>/<shards>"
+        how_many, _, share = os.environ.get("E2E_CRASH_POINTS", "8").partition(":")
+        if how_many == "all":                             # every file operation
             points = list(range(1, len(log) + 1))
-            if ":" in setting:
-                shard, shards = (int(x) for x in setting.split(":")[1].split("/"))
-                points = points[shard - 1::shards]
         else:
-            points = pick_crash_points(log, int(setting))
+            points = pick_crash_points(log, int(how_many))
+        if share:                                         # "8:2/4" = the second quarter of them (to run in parallel)
+            shard, shards = (int(x) for x in share.split("/"))
+            points = points[shard - 1::shards]
         self.assertGreater(len(log), 100)
         snap = self.base + "_snap"
         for k in points:
@@ -685,6 +709,393 @@ class EndToEnd(unittest.TestCase):
         self.first_ok(self.run_export(mb)[0])
         self.check_backup(mb, self.all_ids(mb))
 
+    # ------------------------------------------------------------------ a program that gets stuck
+    def cut_short(self, mb, when):
+        """A run that never gets past the first file operation `when` is true for,
+        so the user ends Outlook: what is on disk then is what the next run finds."""
+        snap = self.base + "_snap"
+
+        def setup(w):
+            w.crash_when = when
+        result, world = self.run_export(mb, setup=setup, snapshot=snap)
+        self.assertTrue(world.dead, "the run was to be cut short")
+        shutil.rmtree(self.base)
+        shutil.move(snap, self.base)
+
+    def row(self, eid):
+        return {r["EntryID"]: r for r in read_index(self.root)}[eid]
+
+    def pdf_text(self, rel):
+        import pymupdf
+        with pymupdf.open(os.path.join(self.root, rel.replace("\\", "/"))) as doc:
+            return "".join(page.get_text() for page in doc)
+
+    def forget_steps(self):
+        """Makes the staging folders those of the version before steps were noted."""
+        staging = os.path.join(self.root, "_System", "Staging")
+        for name in os.listdir(staging):
+            path = os.path.join(staging, name, "transaction.txt")
+            if os.path.exists(path):
+                text = read_file(path)[2:].decode("utf-16-le")
+                text = "".join(l for l in text.splitlines(True) if not l.startswith("Step="))
+                with open(path, "wb") as fh:
+                    fh.write(b"\xff\xfe" + text.encode("utf-16-le"))
+
+    def test_word_stuck_on_an_email_then_outlook_ended(self):
+        """The next run makes a simple PDF of that email instead, and never holds up again."""
+        for older_version in (False, True):
+            with self.subTest(older_version=older_version):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+                n = len(self.all_ids(mb))
+                self.cut_short(mb, lambda op: "email.pdf (kind 1) Note to self" in op)
+                if older_version:
+                    self.forget_steps()
+                result, world = self.run_export(mb)
+                self.assertEqual(self.first_ok(result)[2], 0)
+                self.check_backup(mb, self.all_ids(mb), statuses={"E04": "Partial", "E01": "Success", "E05": "Success"})
+                self.assertFalse(any("(kind 1) Note to self" in op for op in world.op_log), "tried in full again")
+                r = self.row("E04")
+                self.assertIn("shows only the text (Word got stuck on the full version in an earlier run)", r["Problems"])
+                self.assertIn("Note to self (kind 6)", self.pdf_text(r["Pdf"]))
+                self.assertIn("The last run ended while Word was making the PDF of this email" +
+                              ("" if older_version else ' "Note to self"'), self.problems())
+                self.assertIn(" - all of them", self.summary(world))
+                before = read_index(self.root)                # and so it stays
+                result, world = self.run_export(mb)
+                self.assertEqual(self.first_ok(result)[:2], [0, n])
+                self.assertEqual(read_index(self.root), before)
+
+    def test_word_stuck_on_the_simple_pdf_too(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        n = len(self.all_ids(mb))
+        self.cut_short(mb, lambda op: "email.pdf (kind 1) Note to self" in op)
+        self.cut_short(mb, lambda op: "email.pdf (kind 6) Note to self" in op)
+        for run in range(2):
+            result, world = self.run_export(mb)
+            self.assertFalse(any("Convert email.pdf" in op and "Note to self" in op for op in world.op_log))
+            self.check_backup(mb, self.all_ids(mb), statuses={"E04": "OriginalOnly", "E05": "Success"})
+            self.assertEqual(self.row("E04")["Pdf"], "")
+            self.assertIn("2nd attempt", self.row("E04")["Problems"])
+        self.assertEqual(self.first_ok(result)[:2], [0, n], "it was made again")
+
+    def test_attachment_that_gets_excel_stuck(self):
+        for older_version in (False, True):
+            with self.subTest(older_version=older_version):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+                self.cut_short(mb, lambda op: "001.xlsx.pdf (kind 4) Budget for Q2" in op)
+                if older_version:
+                    self.forget_steps()
+                result, world = self.run_export(mb)
+                self.first_ok(result)
+                self.check_backup(mb, self.all_ids(mb), statuses={"E01": "Partial", "E08": "Success"})
+                r = self.row("E01")
+                self.assertIn("Budget for Q2 (kind 1)", self.pdf_text(r["Pdf"]), "its own PDF is the full one")
+                self.assertEqual(r["AttPdfs"], "|", "no PDF copy of the workbook")
+                self.assertIn("as an earlier run got stuck on it (the original is kept): Budget.xlsx", r["Problems"])
+
+    def test_outlook_stuck_on_an_email(self):
+        """Outlook itself does not come back from an email: tried twice, then passed over."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        ids = self.all_ids(mb)
+        self.cut_short(mb, lambda op: op.startswith("SaveAs ") and "email.msg (9)" in op)   # (the first email, E01)
+        self.assertEqual(read_index(self.root), [])
+        self.cut_short(mb, lambda op: op.startswith("SaveAs ") and "email.msg (9)" in op)
+        self.assertIn("The last run ended while Outlook was reading and saving the .msg copy", self.problems())
+        for run in range(2):
+            result, world = self.run_export(mb)
+            self.assertEqual(self.first_ok(result)[0], (len(ids) - 1, 0)[run])
+            self.assertEqual({r["EntryID"] for r in read_index(self.root)}, ids - {"E01"})
+            self.assertIn("NOT in the backup yet: 1 (1 skipped", self.summary(world))
+        self.assertIn("Outlook itself got stuck on this email in 2 runs", self.problems())
+        staging = os.path.join(self.root, "_System", "Staging")
+        for name in os.listdir(staging):                      # as the message says: to have it tried again
+            if name.startswith("txn_"):
+                shutil.rmtree(os.path.join(staging, name))
+        self.assertEqual(self.first_ok(self.run_export(mb)[0])[0], 1)
+        self.check_backup(mb, ids)
+
+    def test_outlook_stuck_on_an_attachment(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        for run in range(2):
+            self.cut_short(mb, lambda op: op.startswith("SaveAsFile Budget.xlsx"))
+        self.first_ok(self.run_export(mb)[0])
+        self.check_backup(mb, self.all_ids(mb), failed_atts={"Budget.xlsx"}, statuses={"E01": "Partial"})
+        self.assertIn("Attachment not saved: Budget.xlsx (Outlook got stuck on it in 2 runs", self.problems())
+
+    def test_word_stuck_and_ended_while_the_run_goes_on(self):
+        """The user ends the stuck Word in the Task Manager: no second try with the full version."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+
+        def setup(w):
+            w.fail_convert[("Note to self", 1)] = 4
+        result, world = self.run_export(mb, setup=setup)
+        self.first_ok(result)
+        self.assertEqual(sum("(kind 1) Note to self" in op for op in world.op_log), 1)
+        self.check_backup(mb, self.all_ids(mb), statuses={"E04": "Partial", "E03": "Success", "E05": "Success"})
+        self.assertIn("(Word got stuck on the full version and was ended)", self.row("E04")["Problems"])
+        self.assertEqual(self.first_ok(self.run_export(mb)[0])[0], 0, "it was made again")
+
+    def test_word_stuck_on_three_emails_in_a_row(self):
+        """Then the cause is the PC: simple PDFs for the rest of the run, and full ones in the next."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        stuck = {"E03": "Re: Fw: plan / draft? <v2>", "E04": "Note to self", "E05": ""}
+
+        def setup(w):
+            for subject in stuck.values():
+                w.fail_convert[(subject, 1)] = 4
+        result, world = self.run_export(mb, setup=setup)
+        self.first_ok(result)
+        rows = {r["EntryID"]: r for r in self.check_backup(mb, self.all_ids(mb))}
+        simple = {e for e, r in rows.items() if "shows only the text" in r["Problems"]}
+        self.assertEqual(simple, self.all_ids(mb) - {"E01", "E02"})
+        self.assertIn("so the rest of this run makes simple PDFs", self.problems())
+        result, world = self.run_export(mb)
+        self.assertEqual(self.first_ok(result)[0], len(simple) - 3)
+        rows = {r["EntryID"]: r for r in self.check_backup(mb, self.all_ids(mb))}
+        self.assertEqual({e for e, r in rows.items() if "shows only the text" in r["Problems"]}, set(stuck))
+        self.assertEqual(self.first_ok(self.run_export(mb)[0])[0], 0)
+
+    def test_email_word_cannot_lay_out(self):
+        """Word gives an error: a simple PDF at once, and one more try in the next run."""
+        for works_later in (True, False):
+            with self.subTest(works_later=works_later):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+
+                def setup(w):
+                    w.fail_convert[("Note to self", 1)] = 1
+                self.first_ok(self.run_export(mb, setup=setup)[0])
+                self.check_backup(mb, self.all_ids(mb), statuses={"E04": "Partial"})
+                self.assertIn("(Word could not make the full version); the .msg copy has the original look. It is "
+                              "tried once more in the next run.", self.row("E04")["Problems"])
+                result, world = self.run_export(mb, setup=None if works_later else setup)
+                self.assertEqual(self.first_ok(result)[0], 1)
+                self.check_backup(mb, self.all_ids(mb), statuses={"E04": "Success" if works_later else "Partial"})
+                if not works_later:
+                    self.assertIn("2nd attempt - still only the text", self.row("E04")["Problems"])
+                    self.assertNotIn("tried once more", self.row("E04")["Problems"])
+                self.assertEqual(self.first_ok(self.run_export(mb, setup=setup)[0])[0], 0, "made a third time")
+
+    # ------------------------------------------------------------------ the mailbox changes during a run
+    def test_emails_moved_and_deleted_during_a_run(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        inbox = self.store_root.children[0]
+        client = inbox.children[0]
+        later = inbox.add("Later")
+
+        def on_open(w, eid):                                  # at the first email opened, after all were listed
+            if any(it["EntryID"] == "E07" for it in client.items):
+                moved = next(it for it in client.items if it["EntryID"] == "E07")
+                client.items.remove(moved)
+                moved["EntryID"] = "E07-moved"                # (a move gives an email another EntryID)
+                later.items.append(moved)
+                inbox.items[:] = [it for it in inbox.items if it["EntryID"] != "E05"]   # deleted
+
+        def setup(w):
+            w.on_open = on_open
+        result, world = self.run_export(mb, setup=setup)
+        self.first_ok(result)
+        self.check_backup(mb, self.all_ids(mb) - {"E07-moved"})
+        self.assertIn("NOT in the backup yet: 2 (2 moved or deleted in Outlook during the run)", self.summary(world))
+        self.assertNotIn("| ERROR |", self.problems())
+        self.assertEqual(self.first_ok(self.run_export(mb)[0])[0], 1)
+        self.check_backup(mb, self.all_ids(mb))
+
+    def test_folder_whose_emails_all_changed_during_a_run(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        big = self.store_root.children[0].add("Big")
+        for i in range(40):
+            self.new_email(mb, "B%02d" % i, "Number %d" % i, 10 + i, folder=big)
+
+        def on_open(w, eid):
+            for it in big.items:
+                if not it["EntryID"].endswith("-new"):
+                    it["EntryID"] += "-new"
+        result, world = self.run_export(mb, setup=lambda w: setattr(w, "on_open", on_open))
+        self.assertEqual(self.first_ok(result)[0], len(self.all_ids(mb)))
+        self.check_backup(mb, self.all_ids(mb))
+        self.assertIn("so the folder is listed again", self.events())
+        self.assertNotIn("| ERROR |", self.problems())
+        self.assertNotIn("could not be opened", self.problems())
+        shown = [p for p in world.progress if p[0].startswith("Step 2 of 5")]
+        self.assertTrue(all(0 <= p[1] <= 100 for p in shown), shown)
+
+    def test_emails_that_cannot_be_opened_by_their_ids(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        for i in range(30):
+            self.new_email(mb, "B%02d" % i, "Number %d" % i, 10 + i)
+        result, world = self.run_export(mb, setup=lambda w: w.fail_open_item.add("*"))
+        self.assertEqual(self.first_ok(result)[0], len(self.all_ids(mb)))
+        self.assertIn("going through it item by item", self.events())
+        self.check_backup(mb, self.all_ids(mb))
+        # one email that cannot be opened is an error, and does not hold up the rest
+        self.new_email(mb, "N01", "Damaged", 60)
+        self.new_email(mb, "N02", "Fine", 61)
+        result, world = self.run_export(mb, setup=lambda w: w.fail_open_item.add("N01"))
+        self.assertEqual(self.first_ok(result)[0], 1)
+        self.check_backup(mb, self.all_ids(mb) - {"N01"})
+        self.assertIn("NOT in the backup yet: 1 (1 could not be opened)", self.summary(world))
+        self.assertIn("could not be opened (", self.problems())
+
+    def test_table_ids_that_differ_from_the_emails_own(self):
+        """Some mail stores list emails under other (short-term) IDs than the emails give themselves."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        n = len(self.all_ids(mb))
+        self.assertEqual(self.first_ok(self.run_export(mb, setup=lambda w: setattr(w, "short_ids", True))[0])[:2], [n, 0])
+        self.check_backup(mb, self.all_ids(mb))
+        self.assertEqual(self.first_ok(self.run_export(mb, setup=lambda w: setattr(w, "short_ids", True))[0])[:2], [0, n])
+        self.assertEqual(self.events().count("lists its emails under temporary IDs"), 2)    # (once a run)
+        self.check_backup(mb, self.all_ids(mb))
+
+    # ------------------------------------------------------------------ the progress window
+    def test_percentage_counts_the_new_emails(self):
+        """The test version in a mailbox with many old emails: the percentage is of what there is
+        to do, not of the whole mailbox (where it would stay at 0%)."""
+        mb = fo.Mailbox(accounts=("me@example.com",))
+        me = mb.add_store("me@example.com", "S1")
+        inbox = me.add("Inbox", "inbox")
+        now = dt.datetime.now().replace(microsecond=0)
+        inbox.items += [fo.email_data("OLD%d" % i, "Old %d" % i, received=now - dt.timedelta(days=100 + i))
+                        for i in range(300)]
+        inbox.items += [fo.email_data("M%d" % i, "New %d" % i, received=now - dt.timedelta(days=1 + i)) for i in range(5)]
+        self.store_root = me
+        self.mailbox_accounts = mb.accounts
+        self.lo.add_module("EmailExtractor", program_source(TEST_CODE))
+        try:
+            result, world = self.run_export(mb)
+            self.assertEqual(self.first_ok(result)[:2], [5, 0])
+            self.assertIn("Outside the age limits: 300", self.summary(world))
+        finally:
+            self.restore()
+        shown = [p for p in world.progress if p[0].startswith("Step 2 of 5:  Archiving the new emails")]
+        self.assertEqual(sorted({p[1] for p in shown}), [0, 20, 40, 60, 80])
+        self.assertEqual([p[1] for p in shown], sorted(p[1] for p in shown), "it only goes up")
+        self.assertIn("  -  2 of 5 done", " ".join(p[0] for p in shown))
+        steps = [p[3] for p in shown]
+        self.assertTrue(any(t.startswith("Making the email PDF  (since ") and "New 3" in t for t in steps), steps[:9])
+        phases = [p[0].split(":")[0] for p in world.progress]
+        self.assertEqual(sorted(set(phases) - {"Starting"}), ["Step %d of 5" % i for i in range(1, 6)], set(phases))
+
+    # ------------------------------------------------------------------ Outlook is brought up to date first
+    def empty_outbox(self, mb):
+        for f in self.store_root.walk():
+            if f.kind == "outbox":
+                f.items.clear()
+
+    def test_new_mail_is_fetched_first(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        self.first_ok(self.run_export(mb)[0])
+        self.assertIn("Mail is waiting in the Outbox, so Outlook is not asked", self.events())   # (it would be sent)
+        self.empty_outbox(mb)
+
+        def setup(w):
+            w.on_sync = lambda: self.new_email(mb, "N01", "[EXTERNAL] Just in", 20)
+        result, world = self.run_export(mb, setup=setup)
+        self.assertEqual((world.sync_calls, self.first_ok(result)[0]), (1, 1))
+        self.check_backup(mb, self.all_ids(mb))
+        self.assertIn("Outlook is up to date (1 more items than at the start)", self.events())
+        self.assertIn(" - all of them", self.summary(world))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "_System", "SendReceive.txt")))
+
+    def test_outlook_stuck_on_send_receive(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        self.empty_outbox(mb)
+        self.cut_short(mb, lambda op: op == "SendAndReceive")
+        for run in range(2):                                  # never asked again
+            result, world = self.run_export(mb)
+            self.first_ok(result)
+            self.assertEqual(world.sync_calls, 0)
+        self.assertIn("as an earlier run got stuck on that", self.events())
+        self.check_backup(mb, self.all_ids(mb))
+
+    def test_outlook_offline(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+
+        def setup(w):
+            w.offline = True
+            w.answers = [("Outlook is offline right now", 2)]
+        self.assertEqual(self.run_export(mb, setup=setup)[0], "NOT STARTED")
+        self.assertEqual(os.listdir(self.root), [])
+        result, world = self.run_export(mb, setup=lambda w: setattr(w, "offline", True))
+        self.first_ok(result)
+        self.assertEqual(world.sync_calls, 0)
+        self.assertIn("Outlook was offline", self.summary(world))
+        self.check_backup(mb, self.all_ids(mb))
+
+    def test_email_that_is_not_downloaded_yet_waits(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        result, world = self.run_export(mb, setup=lambda w: w.header_only.add("E03"))
+        self.first_ok(result)
+        self.check_backup(mb, self.all_ids(mb) - {"E03"})
+        self.assertIn("NOT in the backup yet: 1 (1 not downloaded by Outlook yet)", self.summary(world))
+        self.assertEqual(self.first_ok(self.run_export(mb)[0])[0], 1)
+        self.check_backup(mb, self.all_ids(mb))
+
+    def test_search_folder(self):
+        """A search folder shows emails of many folders: each is archived under its own
+        one - and those in folders that are left out are neither archived nor counted."""
+        for tables in ("works", None):
+            with self.subTest(tables=tables):
+                shutil.rmtree(self.root)
+                os.mkdir(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+                items = {it["EntryID"]: it for _, it in mb.all_items()}
+                search = self.store_root.add_search("Large mail", [items[k] for k in ("E01", "JUNK1", "E07", "E09")])
+                result, world = self.run_export(mb, start=search, setup=lambda w: setattr(w, "table_mode", tables))
+                self.assertEqual(self.first_ok(result)[:3], [3, 0, 0])
+                rows = self.check_backup(mb, ["E01", "E07", "E09"])
+                self.assertEqual({r["EntryID"]: r["Folder"].split("\\")[1:] for r in rows},
+                                 {"E01": ["Inbox"], "E07": ["Inbox", "Client A \u00e9"], "E09": ["Sent Items"]})
+                self.assertIn("Emails in the folders you chose: 3\r\nIn the backup: 3 - all of them", self.summary(world))
+                # the whole mailbox after that: the three are not archived twice
+                self.assertEqual(self.first_ok(self.run_export(mb)[0])[:2], [len(self.all_ids(mb)) - 3, 3])
+                self.check_backup(mb, self.all_ids(mb))
+
+    def test_what_is_left_out_is_said(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        result, world = self.run_export(mb)
+        self.assertIn("Folders left out: Junk Email (1)", self.summary(world))
+        self.assertNotIn("Outlook may not keep it on this PC", self.summary(world))
+        self.assertIn("Left out: \\\\me@example.com\\Junk Email (1 items)", self.events())
+        # Outlook keeps the last 12 months on the PC: the oldest email is just that old
+        now = dt.datetime.now().replace(microsecond=0)
+        for months_old, noted in ((12, True), (9, False)):
+            with self.subTest(months_old=months_old):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = fo.Mailbox(accounts=("me@example.com",))
+                me = mb.add_store("me@example.com", "S1")
+                me.add("Inbox", "inbox").items += [
+                    fo.email_data("M1", "Oldest", received=now - dt.timedelta(days=months_old * 30.4)),
+                    fo.email_data("M2", "Newest", received=now - dt.timedelta(days=3))]
+                self.store_root = me
+                result, world = self.run_export(mb, setup=lambda w: setattr(w, "cached", True))
+                self.first_ok(result)
+                self.assertEqual("Any mail older than 12 months?" in self.summary(world), noted, self.summary(world))
+
     # ------------------------------------------------------------------ between runs
     def test_new_mail_and_files_deleted_by_hand(self):
         mb = self.make_mailbox()
@@ -795,7 +1206,7 @@ class EndToEnd(unittest.TestCase):
     def test_store_without_tables_falls_back_to_item_by_item(self):
         mb = self.make_mailbox()
         self.mailbox_accounts = mb.accounts
-        for mode in ("raise", "garbage"):          # the table fails to read, or gives rows that cannot be used
+        for mode in ("raise", "garbage", None):    # the table fails to read, gives rows that cannot be used, or is missing
             with self.subTest(mode=mode):
                 shutil.rmtree(self.root)
                 os.makedirs(self.root)
@@ -804,8 +1215,9 @@ class EndToEnd(unittest.TestCase):
                     w.table_mode = mode
                 result, world = self.run_export(mb, setup=setup)
                 self.assertEqual(self.first_ok(result)[:2], [len(self.all_ids(mb)), 0])
-                self.assertIn("going through it item by item", self.events())
+                self.assertIn("going through it item by item" if mode else "items, looked at one by one", self.events())
                 self.check_backup(mb, self.all_ids(mb))
+                self.assertEqual(self.first_ok(self.run_export(mb, setup=setup)[0])[:2], [0, len(self.all_ids(mb))])
 
     def test_test_version_archives_only_the_last_month(self):
         """OutlookEmailExtractor-TEST-last-month.txt: only the emails of the last 31 days."""

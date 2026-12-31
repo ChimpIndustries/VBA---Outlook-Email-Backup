@@ -71,12 +71,22 @@ class World:
         self.stopped = False
         self.stop_calls = 0
         self.convert_calls = 0
-        self.fail_convert = {}                 # subject -> result (1 = failed, 2 = give up)
+        self.fail_convert = {}                 # subject, or (subject, kind) -> result (1 = failed, 2 = give up,
+        #                                        4 = Word got stuck on it and was ended)
         self.fail_save_attachment = set()      # attachment names that cannot be saved
         self.fail_open_shared = set()          # .msg subjects that cannot be opened for the .eml
         self.locked = set()                    # lower-case real paths that cannot be replaced or deleted
         self.opened = []                       # what Shell.Application was asked to open
-        self.table_mode = None                 # "broken": folders give a table that cannot be read
+        self.table_mode = "works"              # None: no tables; "raise", "garbage": tables that cannot be used
+        self.short_ids = False                 # True: tables give another EntryID than the email itself has
+        self.on_open = None                    # called with (world, EntryID) before an email is opened by its ID
+        self.fail_open_item = set()            # EntryIDs that cannot be opened ("*" = none can)
+        self.on_sync = None                    # called when Outlook is asked to send and receive
+        self.sync_calls = 0
+        self.offline = False
+        self.cached = False                    # Outlook keeps a copy of the mailbox (Cached Exchange Mode)
+        self.header_only = set()               # EntryIDs of emails Outlook has only the header of
+        self.progress = []                     # what the progress window showed: (phase, percent, line, step)
         self.session = FakeSession(self, mailbox)
 
     # ----- operations and crashes
@@ -234,7 +244,10 @@ class Coll(Fake, XIndexAccess, XEnumerationAccess):
 # ---------------------------------------------------------------------- the hooks (mTestHooks)
 class Hooks(Fake):
     PROPS = ("Session",)
-    METHODS = ("NewObject", "Ask", "Convert", "StopNow", "NativePath")
+    METHODS = ("NewObject", "Ask", "Convert", "StopNow", "NativePath", "Shown")
+
+    def m_Shown(self, phase, percent, line, step):
+        self.world.progress.append((phase, int(percent), line, step))
 
     def m_NativePath(self, path):
         """VBA's own Open and Kill: LibreOffice on Linux does not treat "\\" as a separator."""
@@ -263,9 +276,9 @@ class Hooks(Fake):
 
     def m_Convert(self, kind, src, dst, subject):
         """Stands in for Word, Excel and PowerPoint: writes a small, valid PDF."""
-        self.world.op("Convert " + os.path.basename(str(dst)))
+        self.world.op("Convert %s (kind %d) %s" % (os.path.basename(str(dst)), int(kind), subject))
         self.world.convert_calls += 1
-        result = self.world.fail_convert.get(subject)
+        result = self.world.fail_convert.get((subject, int(kind)), self.world.fail_convert.get(subject))
         if result:
             return result
         write_pdf(self.world.real(dst), "%s (kind %d) %s" % (subject, int(kind), os.path.basename(str(src))))
@@ -903,12 +916,20 @@ class FolderData:
         self.kind = kind                       # mail, inbox, sent, outbox, junk, root, calendar ...
         self.items = []
         self.children = []
+        self.searches = []                     # search folders (of a store's root): their items lie elsewhere
         self.entry_id = "F%s-%s" % (store_id, abs(hash((name, id(self)))) % 10 ** 8)
         self.default_type = 1 if kind == "calendar" else 0
 
     def add(self, name, kind="mail"):
         f = FolderData(name, self, self.store_id, kind)
         self.children.append(f)
+        return f
+
+    def add_search(self, name, items):
+        """A search folder: it shows emails of other folders."""
+        f = FolderData(name, self, self.store_id, "search")
+        f.items = list(items)
+        self.searches.append(f)
         return f
 
     def walk(self):
@@ -969,9 +990,24 @@ def msg_from_bytes(raw):
 
 
 class FakeSession(Fake):
-    PROPS = ("Stores", "Accounts")
-    METHODS = ("GetDefaultFolder", "GetFolderFromID", "GetItemFromID", "OpenSharedItem", "PickFolder")
+    PROPS = ("Stores", "Accounts", "Offline", "ExchangeConnectionMode")
+    METHODS = ("GetDefaultFolder", "GetFolderFromID", "GetItemFromID", "OpenSharedItem", "PickFolder",
+               "SendAndReceive")
     MAILBOX = True
+
+    def p_Offline(self):
+        return self.world.offline
+
+    def p_ExchangeConnectionMode(self):
+        return 200 if self.world.offline else 700
+
+    def m_SendAndReceive(self, show_progress):
+        self.world.op("SendAndReceive")
+        if any(f.kind == "outbox" and f.items for root in self.mb.stores for f in root.walk()):
+            self.world.violations.append("Send/Receive with mail waiting in the Outbox: it would be sent")
+        self.world.sync_calls += 1
+        if self.world.on_sync:
+            self.world.on_sync()
 
     def __init__(self, world, mailbox):
         super().__init__(world)
@@ -1009,12 +1045,17 @@ class FakeSession(Fake):
 
     def m_GetFolderFromID(self, eid, sid=""):
         for root in self.mb.stores:
-            for f in root.walk():
+            for f in list(root.walk()) + root.searches:
                 if f.entry_id == eid:
                     return self.folder(f)
         raise RuntimeError("The operation failed. An object could not be found.")
 
     def m_GetItemFromID(self, eid, sid=""):
+        eid = eid[6:] if eid.startswith("SHORT-") else eid
+        if self.world.on_open:
+            self.world.on_open(self.world, eid)
+        if eid in self.world.fail_open_item or "*" in self.world.fail_open_item:
+            raise RuntimeError("The operation failed.")
         for f, it in self.mb.all_items():
             if it["EntryID"] == eid:
                 return self.item(f, it)
@@ -1048,7 +1089,7 @@ class FakeAccount(Fake):
 
 
 class FakeStore(Fake):
-    PROPS = ("StoreID", "DisplayName")
+    PROPS = ("StoreID", "DisplayName", "IsCachedExchange")
     METHODS = ("GetDefaultFolder", "GetSearchFolders", "GetRootFolder")
     MAILBOX = True
 
@@ -1063,11 +1104,14 @@ class FakeStore(Fake):
     def p_DisplayName(self):
         return self.root.name
 
+    def p_IsCachedExchange(self):
+        return self.world.cached
+
     def m_GetDefaultFolder(self, n):
         return self.session.default_folder(self.root, n)
 
     def m_GetSearchFolders(self):
-        return Coll(self.world, [], mailbox=True)
+        return Coll(self.world, [self.session.folder(f) for f in self.root.searches], mailbox=True)
 
     def m_GetRootFolder(self):
         return self.session.folder(self.root)
@@ -1103,7 +1147,9 @@ class FakeFolder(Fake):
         return self.data.default_type
 
     def p_Items(self):
-        return Coll(self.world, [self.session.item(self.data, it) for it in self.data.items], mailbox=True)
+        home = {id(it): f for f, it in self.session.mb.all_items()} if self.data.kind == "search" else {}
+        return Coll(self.world, [self.session.item(home.get(id(it), self.data), it) for it in self.data.items],
+                    mailbox=True)
 
     def p_Folders(self):
         return Coll(self.world, [self.session.folder(c) for c in self.data.children], mailbox=True)
@@ -1114,7 +1160,49 @@ class FakeFolder(Fake):
     def m_GetTable(self, *a):
         if self.world.table_mode in ("garbage", "raise"):
             return BrokenTable(self.world, len(self.data.items))
-        raise RuntimeError("tables are not available here (the item-by-item way is used)")
+        if self.world.table_mode is None:
+            raise RuntimeError("tables are not available here (the item-by-item way is used)")
+        return FolderTable(self.world, self.data.items)
+
+
+class FolderTable(Fake):
+    """A folder's table as Outlook gives it: the columns asked for, some rows at
+    a time, without opening an item.  (A list of rows: Basic cannot be given a
+    two-dimensional array from here - see TableValue in the program.)"""
+    PROPS = ("Columns", "EndOfTable")
+    METHODS = ("GetArray", "GetRowCount", "GetNextRow")
+    MAILBOX = True
+
+    def __init__(self, world, items):
+        super().__init__(world)
+        self.items = list(items)
+        self.columns = TableColumns(world)
+        self.pos = 0
+
+    def p_Columns(self):
+        return self.columns
+
+    def p_EndOfTable(self):
+        return self.pos >= len(self.items)
+
+    def m_GetRowCount(self):
+        return len(self.items)
+
+    def m_GetNextRow(self):
+        self.pos += 1
+
+    def cell(self, it, name):
+        if name == "EntryID":
+            return ("SHORT-" if self.world.short_ids else "") + it["EntryID"]
+        if name == PR_MESSAGE_FLAGS:
+            return 5 if it.get("Submitted") else 1
+        when = it[name]                          # ReceivedTime, SentOn, CreationTime
+        return ole_date(dt.datetime.fromisoformat(when)) if when else None
+
+    def m_GetArray(self, count):
+        batch = self.items[self.pos:self.pos + int(count)]
+        self.pos += len(batch)
+        return tuple(tuple(self.cell(it, name) for name in self.columns.names) for it in batch)
 
 
 class BrokenTable(Fake):
@@ -1152,11 +1240,15 @@ class TableColumns(Fake):
     METHODS = ("RemoveAll", "Add")
     MAILBOX = True
 
+    def __init__(self, world):
+        super().__init__(world)
+        self.names = ["EntryID", "Subject"]
+
     def m_RemoveAll(self):
-        pass
+        self.names = []
 
     def m_Add(self, name):
-        pass
+        self.names.append(name)
 
 
 class PropertyAccessor(Fake):
@@ -1180,7 +1272,7 @@ class PropertyAccessor(Fake):
 class FakeItem(Fake):
     PROPS = ("EntryID", "Subject", "SenderName", "SenderEmailAddress", "To", "CC", "BCC", "ReceivedTime", "SentOn",
              "CreationTime", "Importance", "Categories", "Class", "BodyFormat", "Body", "HTMLBody", "Attachments",
-             "Recipients", "PropertyAccessor", "Parent", "MessageClass", "Size", "UnRead")
+             "Recipients", "PropertyAccessor", "Parent", "MessageClass", "Size", "UnRead", "DownloadState")
     METHODS = ("SaveAs", "Close")
     MAILBOX = True
 
@@ -1255,6 +1347,9 @@ class FakeItem(Fake):
 
     def p_UnRead(self):
         return False
+
+    def p_DownloadState(self):
+        return 0 if self.d["EntryID"] in self.world.header_only else 1
 
     def p_Attachments(self):
         return Coll(self.world, [FakeAttachment(self.world, a, i + 1) for i, a in enumerate(self.d["Attachments"])],

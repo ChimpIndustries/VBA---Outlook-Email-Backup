@@ -21,8 +21,10 @@ Public Function H_Run(ByVal hooks As Object, ByVal root As String, ByVal startFo
     On Error GoTo Crashed
     InitState
     mTotal = CountItems(startFolder, recurse, True)
-    If BeginRun(root, True) Then
-        ProcessFolder startFolder, recurse, True
+    If Not OfflineIsFine() Then
+        H_Run = "NOT STARTED"
+    ElseIf BeginRun(root, True) Then
+        ArchiveNewEmails startFolder, recurse
         FinishRun
         H_Run = "OK " & mCopied & " " & mAlready & " " & mFailedTxn & " " & mEmlMade
     Else

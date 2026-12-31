@@ -47,6 +47,8 @@
 '  writes copies of them to disk.  It never calls Save, Delete, Move, Copy,
 '  Display or Send on a mailbox item and never sets any of its properties.
 '  Every line that touches a mailbox item is marked READ-ONLY - search for it.
+'  (A run starts with Outlook's own Send/Receive, to have the newest mail - but
+'  not while mail waits in an Outbox, so it never sends anything.)
 '
 '  THE CODE FOLLOWS THE SYSTEM'S BLOCKS
 '    Block 1  Global configuration   settings, paths, CleanFileName, EnsurePathExists
@@ -76,6 +78,13 @@
 '
 '  It is safe to stop at any time (close the progress window): everything
 '  archived so far is kept, and the next run carries on where it stopped.
+'
+'  IF NOTHING MOVES IN THE PROGRESS WINDOW FOR 10 MINUTES, Word or Excel is
+'  stuck on an email.  Look for a message from it behind your other windows
+'  (Alt+Tab).  If there is none, press Ctrl+Shift+Esc and end "Microsoft Word"
+'  (or "Microsoft Excel") under "Background processes": the run goes on by
+'  itself.  Or restart the PC and run the macro again.  Either way it goes
+'  around the step it was stuck on, and that email gets a simpler PDF.
 '==============================================================================
 Option Explicit
 
@@ -89,6 +98,7 @@ Private Const BACKUP_ROOT As String = ""                    ' "" = ask (last cho
 Private Const TIMESTAMP_FORMAT As String = "yyyy-mm-dd_hhmmss"   ' the start of every file name (mm after hh = minutes)
 
 ' --- Which emails ------------------------------------------------------------
+Private Const CHECK_FOR_NEW_MAIL_FIRST As Boolean = True    ' each run starts with Outlook's Send/Receive, so the newest mail is in it
 Private Const ONLY_OLDER_THAN_DAYS As Long = 0              ' email age limit: e.g. 365 = only mail at least a year old (0 = off)
 Private Const ONLY_NEWER_THAN_DAYS As Long = 0              ' e.g. 3650 = only the last ten years (0 = off)
 Private Const SKIP_JUNK_AND_SYSTEM_FOLDERS As Boolean = True ' Junk Email, Sync Issues, Conflicts, RSS Feeds
@@ -99,6 +109,8 @@ Private Const SKIP_FOLDER_NAMES As String = ""              ' more to skip, e.g.
 Private Const SKIP_INLINE_IMAGES As Boolean = True          ' not the pictures that are part of the text (logos, signatures)
 Private Const CONVERT_ATTACHMENTS As Boolean = True         ' searchable PDF copies of Word, Excel, PowerPoint, text and email attachments
 Private Const MAX_CONVERT_MB As Long = 50                   ' bigger attachments get no PDF copy (the original is kept)
+Private Const MAX_TEXT_CONVERT_MB As Long = 2               ' the same for .txt and .html files (Word needs very long for big ones)
+Private Const MAX_EXCEL_PAGES As Long = 1000                ' a workbook that would fill more pages gets no PDF copy either
 
 ' --- Conversion (Block 4) ----------------------------------------------------
 Private Const WORD_TYPES As String = "doc docx docm dot dotx dotm rtf odt txt htm html"
@@ -109,7 +121,7 @@ Private Const LEGACY_TYPES As String = "doc dot rtf xls ppt pps"   ' old binary 
 Private Const BLOCK_REMOTE_CONTENT As Boolean = True        ' never download pictures from the internet (faster, private)
 Private Const FIT_WIDE_CONTENT As Boolean = True            ' shrink pictures and tables that are wider than the page
 Private Const MAKE_PDF_A As Boolean = False                 ' PDF/A-1b (archival PDF standard) for emails
-Private Const RESTART_APPS_EVERY As Long = 200              ' fresh copies of Word/Excel/PowerPoint now and then
+Private Const RESTART_APPS_EVERY As Long = 100              ' fresh copies of Word/Excel/PowerPoint now and then
 Private Const TAGGED_PDF As Boolean = False                 ' accessibility tags in the PDFs (slower; search works either way)
 
 ' --- Validation & retry (Block 5) --------------------------------------------
@@ -150,6 +162,7 @@ Private Const PORTFOLIO_STATE_FILE As String = "Portfolio.txt"
 Private Const EML_TRIES_FILE As String = "EmlNotMade.txt"   ' in _System: .eml copies that failed
 Private Const EML_BUSY_FILE As String = "EmlInProgress.txt" ' in _System: the .eml copy being made
 Private Const DIRECTION_FILE As String = "SentHints.txt"    ' in _System: what makes an email "Sent"
+Private Const SYNC_FILE As String = "SendReceive.txt"       ' in _System, only while Outlook is asked for new mail
 Private Const PORTFOLIO_TEMP_DIR As String = "Portfolio being written"
 Private Const README_FILE As String = "READ ME - How to use this backup.txt"
 Private Const ATT_SUFFIX As String = " [attachments]"
@@ -161,8 +174,7 @@ Private Const MAX_TREE_DIR As Long = 150            ' beyond this, folder names 
 Private Const SHORT_NAME_MIN As Long = 12           ' a folder name this short is never shortened
 Private Const FOLDER_ROOM_FILE As String = "FolderNameRoom.txt"
 Private Const RUN_LOCK_FILE As String = "RUNNING.lock"
-Private Const PHASE_ARCHIVE As String = "Archiving emails"     ' the phases the progress window names
-Private Const REDO_MARK As String = "2nd attempt"   ' in the index: this email was made again, and still has no PDF
+Private Const REDO_MARK As String = "2nd attempt"   ' in the index: this email was made again, and is not once more
 Private Const MAX_DIR_AND_BASE As Long = 210        ' keeps room for attachment names below MAX_PATH
 Private Const MAX_PATH_CHARS As Long = 255
 Private Const MAX_INDEX_TEXT As Long = 500
@@ -197,10 +209,30 @@ Private Const CONV_MSG As Long = 2
 Private Const CONV_WORD As Long = 3
 Private Const CONV_EXCEL As Long = 4
 Private Const CONV_POWERPOINT As Long = 5
+Private Const CONV_EMAIL_TEXT As Long = 6            ' a simple PDF of the email's details and text
 Private Const CONV_PDF As Long = 7
 Private Const RESULT_DONE As Long = 0
 Private Const RESULT_FAILED As Long = 1              ' worth another try
 Private Const RESULT_GIVE_UP As Long = 2             ' e.g. password-protected: trying again cannot help
+Private Const RESULT_NOT_WANTED As Long = 3          ' left as an original on purpose (a PDF of thousands of pages, say)
+Private Const RESULT_STUCK As Long = 4               ' its program got stuck on it, and was ended (in the Task Manager)
+
+' What an email's staging folder says is being done (see NoteStep): if a run is
+' cut short there, the next run goes around it (see NoteStuckStep).
+Private Const STEP_OUTLOOK As String = "outlook"     ' Outlook reads the email and saves its .msg copy
+Private Const STEP_EMAIL_PDF As String = "email"     ' Word makes the email's PDF
+Private Const STEP_TEXT_PDF As String = "text"       ' Word makes the simple PDF of its text
+Private Const STEP_SAVE_ATT As String = "save"       ' + number: Outlook saves that attachment
+Private Const STEP_ATT_PDF As String = "att"         ' + number: Word, Excel or PowerPoint makes its PDF copy
+Private Const STEP_COMMIT As String = "commit"       ' the files go into Email Files
+Private Const MAX_STUCK_OUTLOOK As Long = 2          ' runs that may get stuck on the same email in Outlook itself
+Private Const STUCK_SECONDS As Long = 60             ' a program that ends later than this was stuck, not crashed
+Private Const MAX_STUCK_IN_A_ROW As Long = 3         ' then the rest of the run makes simple PDFs only
+Private Const MAX_EMAIL_HTML As Long = 5000000       ' characters: a longer email gets the simple PDF
+Private Const MAX_SIMPLE_TEXT As Long = 1000000      ' characters of the text in a simple PDF
+Private Const MAX_FIT_OBJECTS As Long = 400          ' pictures / tables looked at to make them fit the page
+Private Const TRY_AGAIN_MARK As String = "tried once more in the next run"   ' in the index: see OpenIndex
+Private Const STUCK_MARK As String = "got stuck on the full version"   ' in the index: see BeginTransaction
 
 ' Outlook
 Private Const OL_MAIL_ITEM_TYPE As Long = 0          ' Folder.DefaultItemType of mail folders
@@ -228,8 +260,14 @@ Private Const PR_INTERNET_REFERENCES As String = "http://schemas.microsoft.com/m
 Private Const PR_SMTP_ADDRESS As String = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
 Private Const MSGFLAG_SUBMIT As Long = 4             ' a message handed to Outlook to send
 Private Const SCAN_BATCH As Long = 250               ' table rows read at a time
-Private Const MAX_SCAN_FAILURES As Long = 3          ' unreadable table batches before a folder is left
-Private Const MAX_ITEM_FAILURES As Long = 25         ' unopenable emails in a row before a folder is left
+Private Const MAX_SCAN_FAILURES As Long = 3          ' unreadable table batches before a folder is gone through item by item
+Private Const MAX_ITEM_FAILURES As Long = 25         ' unopenable emails in a row before that
+Private Const MAPI_NOT_FOUND As Long = -2147221233   ' "An object could not be found": moved or deleted since
+Private Const SYNC_POLL_SECONDS As Long = 2          ' while Outlook fetches mail: how often the folders are counted,
+Private Const SYNC_QUIET_SECONDS As Long = 8         ' ... how long none may change for them to be up to date,
+Private Const MAX_SYNC_SECONDS As Long = 180         ' ... and the longest wait
+Private Const OL_HEADER_ONLY As Long = 0             ' DownloadState: Outlook has not fetched the email itself yet
+Private Const OL_FOLDER_JUNK As Long = 23
 
 ' Word, Excel, PowerPoint
 Private Const WD_EXPORT_PDF As Long = 17
@@ -241,6 +279,12 @@ Private Const WD_WIDTH_POINTS As Long = 3
 Private Const WD_BAD_PASSWORD As Long = 5408
 Private Const XL_TYPE_PDF As Long = 0
 Private Const XL_ONE_SHEET As Long = -4167           ' xlWBATWorksheet
+Private Const XL_VISIBLE As Long = -1                ' xlSheetVisible
+Private Const XL_FORMULAS As Long = -4123            ' for Range.Find: LookIn, LookAt, SearchOrder and SearchDirection
+Private Const XL_PART As Long = 2
+Private Const XL_BY_ROWS As Long = 1
+Private Const XL_BY_COLUMNS As Long = 2
+Private Const XL_PREVIOUS As Long = 2
 Private Const PP_SAVE_AS_PDF As Long = 32
 Private Const PP_ALERTS_NONE As Long = 1
 Private Const MSO_TRUE As Long = -1
@@ -298,8 +342,25 @@ Private Type EmailTxn
     MsgFile As String           ' staged and flagged, or ""
     PdfFile As String           ' staged, validated and flagged, or ""
     AttCount As Long            ' its attachments are in the mTxnAtt... arrays below
+    TextOnly As Boolean         ' its PDF shows only the text (see MakeEmailPdf)
+    Stuck As String             ' the steps earlier runs got stuck on: "|email|att2|" ("" = none)
     Problems As String
     Status As String            ' Success / Partial / OriginalOnly ("" = nothing usable)
+End Type
+
+' One Outlook folder's part of the run, as step 1 found it (see ListFolder).
+Private Type FolderJob
+    Folder As Object            ' kept only for a folder that is gone through item by item
+    FolderId As String
+    StoreId As String
+    RelFolder As String         ' mailbox\folder\subfolder ("" = a search folder: each email goes under its own)
+    Label As String
+    ItemByItem As Boolean       ' it gives no list: its items are opened one by one
+    Items As Long               ' how many items it has, and of these ...
+    Already As Long             ' ... in the backup already
+    OutOfRange As Long          ' ... outside the age limits
+    NewCount As Long            ' ... new: mNewIds(FirstNew) and the ones after it
+    FirstNew As Long
 End Type
 
 ' One file that goes into the portfolio (Block 8).
@@ -341,9 +402,21 @@ Private mWasStopped As Boolean
 Private mFatal As String
 Private mBusy As Boolean
 Private mStartTime As Date
-Private mLastProgress As Date
-Private mTotal As Long
-Private mSeen As Long
+Private mTotal As Long              ' step 2: how many emails there are to archive (or items to look at) ...
+Private mSeen As Long               ' ... and how many of them are done
+Private mListing As Boolean         ' step 1 is going on
+Private mJobs() As FolderJob        ' what step 1 found, folder by folder
+Private mJobCount As Long
+Private mNewIds() As String         ' the EntryIDs of all new emails, and their dates
+Private mNewDates() As Date
+Private mNewCount As Long
+Private mListed As Boolean          ' step 1 was finished
+Private mOtherIds As Boolean        ' the lists of folders give other EntryIDs than the emails have themselves
+Private mNotDownloaded As Long      ' emails Outlook has only the header of
+Private mGone As Long               ' emails moved or deleted in Outlook while the run went on
+Private mLeftOut As String          ' folders left out that have emails in them: "Junk Email (23)"
+Private mOldest As Date             ' the oldest email seen in step 1
+Private mSyncNote As String         ' what the summary says about mail that Outlook does not have (yet)
 Private mCopied As Long
 Private mSuccess As Long
 Private mPartial As Long
@@ -368,7 +441,7 @@ Private mLastEmlWork As String     ' an .eml work folder Outlook still held, to 
 Private mFolderShortened As Object  ' folders whose names had to be shortened (logged once)
 Private mFolderRoom As Long         ' room for mailbox\folder\subfolder names (see FitRelFolder)
 Private mRunLock As Object          ' the lock file, open while this run uses the backup folder
-Private mRedoRows As Object         ' EntryID -> index row of an email archived without a PDF, to be made again
+Private mRedoRows As Object         ' EntryID -> index row of an email archived without a full PDF, to be made again
 Private mRedoneIds As Object        ' EntryIDs with more than one index row (made again): tidied at the end
 Private mRedone As Long
 ' The progress window (a small, separate Word window)
@@ -384,13 +457,14 @@ Private mBarPct As Long            ' the bar as last drawn (-1 = unknown length)
 Private mSlotText As Object        ' slot name -> the text it shows (so only changes are written)
 Private mPhase As String           ' what the run is doing now: see SetPhase
 Private mPhaseStart As Date
-Private mPhaseDone As Long         ' progress of a phase that is not the email count
-Private mPhaseTotal As Long
+Private mPhaseDone As Long         ' how much of it is done ...
+Private mPhaseTotal As Long        ' ... of how much (0 = unknown)
 Private mWhereText As String       ' the Outlook folder in hand
 Private mEmailText As String       ' the email in hand
-Private mStepText As String        ' the step in hand ("Making the email PDF")
+Private mStepText As String        ' the step in hand ("Making the email PDF"), and since when
+Private mStepAt As Date
 Private mLastWrite As Single       ' Timer when the window was last written
-Private mRateT(0 To 63) As Date    ' samples of (time, done) for the pace of the last two minutes
+Private mRateT(0 To 63) As Date    ' samples of (time, done) for the pace of the last minutes
 Private mRateN(0 To 63) As Long
 Private mRateAt As Long
 ' The attachments of the email being processed (one transaction at a time):
@@ -405,6 +479,9 @@ Private mB64Ready As Boolean
 
 ' --- Office (Block 4) --------------------------------------------------------
 Private mNoWord As Boolean
+Private mAppGone As Boolean         ' the last conversion failed because its program was gone (ended, or crashed)
+Private mStuckInRow As Long         ' emails in a row that Word got stuck on in this run
+Private mSimplePdfs As Boolean      ' after MAX_STUCK_IN_A_ROW of them: only simple PDFs from then on
 Private mWord As Object
 Private mWordUses As Long
 Private mWordShared As Boolean      ' True if Windows handed us a Word you already had open
@@ -808,7 +885,8 @@ End Function
 '
 '  Every email gets its own staging folder before anything reaches Email Files:
 '      _System\Staging\txn_XXXXXXXXXXXXXXXX\
-'          transaction.txt        which email this is, and how many runs tried it
+'          transaction.txt        which email this is, how many runs tried it, and
+'                                 which step is being done
 '          email\email.msg        + email.msg.success
 '          email\email.pdf        + email.pdf.success once validated (Block 5)
 '          attachments\001.xlsx       + .success
@@ -818,6 +896,16 @@ End Function
 '  Files are committed only once validated, so no partial write ever touches
 '  Email Files.  A failed email stays in staging and is tried again in the
 '  next run; after MAX_TRANSACTION_RUNS failed runs it is skipped.
+'
+'  NO EMAIL CAN HOLD UP THE BACKUP FOR GOOD.  While Word or Excel works on a
+'  file, a macro can only wait, and now and then one never comes back.  So each
+'  step is noted in the staging folder before it starts:
+'    - end the program that is stuck (Task Manager), and this run goes on by
+'      itself: the email gets a simple PDF of its text, an attachment is kept as
+'      the original only;
+'    - end Outlook instead, and the next run goes around the step the last one
+'      got stuck on.
+'  Either way the .msg copy keeps the email exactly as it is.
 '==============================================================================
 
 ' READ-ONLY: everything here only reads properties of the email.
@@ -948,20 +1036,35 @@ Private Function AttachmentContentId(ByVal att As Object) As String
 End Function
 
 ' Opens (or re-opens) the staging folder of an email.  Returns False when the
-' email is to be skipped because it already failed in MAX_TRANSACTION_RUNS runs.
-Private Function BeginTransaction(info As MailInfo, ByVal relFolder As String, txn As EmailTxn) As Boolean
-    Dim prevId As String, prevRuns As Long
+' email is to be skipped: it already failed in MAX_TRANSACTION_RUNS runs, or
+' Outlook itself got stuck on it in MAX_STUCK_OUTLOOK runs.
+Private Function BeginTransaction(ByVal entryId As String, ByVal relFolder As String, txn As EmailTxn) As Boolean
+    Dim prevId As String, prevRuns As Long, lastStep As String, stuck As String, subj As String
 
     ResetTransaction txn
-    txn.Id = TransactionId(info.EntryID)
+    txn.Id = TransactionId(entryId)
     txn.Dir = mStagingRoot & "\" & txn.Id
+    If mRedoRows.Exists(entryId) Then                         ' made again: not the version Word got stuck on
+        If InStr(1, CStr(mRedoRows.Item(entryId)), STUCK_MARK) > 0 Then txn.Stuck = "|" & STEP_EMAIL_PDF & "|"
+    End If
     If mFso.FolderExists(txn.Dir) Then
-        ReadTransactionInfo txn.Dir, prevId, prevRuns
-        If prevId = info.EntryID Then txn.Runs = prevRuns
+        ReadTransactionInfo txn.Dir, prevId, prevRuns, lastStep, stuck, subj
+        If prevId = entryId Then
+            txn.Runs = prevRuns
+            If Len(stuck) > 0 Then txn.Stuck = stuck
+            If Not mFso.FileExists(txn.Dir & "\" & TXN_FAILED_FILE) Then NoteStuckStep txn, lastStep, subj
+        End If
         If Not RollbackCommitted(txn.Dir) Then                ' undo a commit that a crash interrupted
             mFailedTxn = mFailedTxn + 1                       ' (tried again next run)
             LogWarn "Skipped for now - files of an interrupted earlier attempt are still in use; it is tried " & _
                     "again in the next run."
+            Exit Function
+        End If
+        If StuckCount(txn, STEP_OUTLOOK) >= MAX_STUCK_OUTLOOK Then
+            mSkippedTxn = mSkippedTxn + 1
+            LogWarn "NOT archived: Outlook itself got stuck on this email in " & StuckCount(txn, STEP_OUTLOOK) & _
+                    " runs, so it is skipped now. See whether it opens in Outlook. (To have it tried again, " & _
+                    "delete the folder " & txn.Dir & ".)"
             Exit Function
         End If
         If txn.Runs >= MAX_TRANSACTION_RUNS Then
@@ -975,8 +1078,105 @@ Private Function BeginTransaction(info As MailInfo, ByVal relFolder As String, t
     txn.Runs = txn.Runs + 1
     EnsurePathExists txn.Dir & "\" & STAGE_EMAIL_DIR
     EnsurePathExists txn.Dir & "\" & STAGE_ATT_DIR
-    WriteTransactionInfo txn, info, relFolder
+    WriteTransactionInfo txn, entryId, relFolder
     BeginTransaction = True
+End Function
+
+' The staging folder of an email is there, but its last attempt never ended:
+' that run was cut short - usually because a program got stuck on this email
+' and had to be ended.  Whatever was being done then is noted, and gone around
+' this time: a PDF step at once (it does not count as a failed attempt),
+' anything Outlook does itself after it happened twice.
+Private Sub NoteStuckStep(txn As EmailTxn, ByVal lastStep As String, ByVal subj As String)
+    Dim what As String
+    If Len(lastStep) = 0 Then lastStep = StepFromFiles(txn.Dir)   ' (an earlier version of this macro did not note it)
+    what = StepText(lastStep)
+    If Len(what) = 0 Then Exit Sub                            ' (between two steps, or copying to Email Files)
+    If Len(txn.Stuck) = 0 Then txn.Stuck = "|"
+    txn.Stuck = txn.Stuck & lastStep & "|"
+    If Len(subj) > 0 Then subj = " """ & subj & """"
+    If IsPdfStep(lastStep) Then
+        If txn.Runs > 0 Then txn.Runs = txn.Runs - 1
+        LogWarn "The last run ended while " & what & " of this email" & subj & ". That step is left out now, so " & _
+                "that it cannot hold up the backup again."
+    Else
+        LogWarn "The last run ended while " & what & " of this email" & subj & ". It is tried again " & _
+                "now; if that happens once more, it is left out."
+    End If
+End Sub
+
+' "email" -> "Word was making the PDF" ("" for a step that cannot get stuck).
+Private Function StepText(ByVal stepName As String) As String
+    Dim n As String
+    If stepName = STEP_OUTLOOK Then
+        StepText = "Outlook was reading and saving the .msg copy"
+    ElseIf stepName = STEP_EMAIL_PDF Then
+        StepText = "Word was making the PDF"
+    ElseIf stepName = STEP_TEXT_PDF Then
+        StepText = "Word was making the simple PDF"
+    ElseIf Left$(stepName, Len(STEP_SAVE_ATT)) = STEP_SAVE_ATT Then
+        n = Mid$(stepName, Len(STEP_SAVE_ATT) + 1)
+        If IsNumeric(n) Then StepText = "Outlook was saving attachment " & n
+    ElseIf Left$(stepName, Len(STEP_ATT_PDF)) = STEP_ATT_PDF Then
+        n = Mid$(stepName, Len(STEP_ATT_PDF) + 1)
+        If IsNumeric(n) Then StepText = "a PDF copy was being made of attachment " & n
+    End If
+End Function
+
+Private Function IsPdfStep(ByVal stepName As String) As Boolean
+    IsPdfStep = (stepName = STEP_EMAIL_PDF Or stepName = STEP_TEXT_PDF Or _
+                 Left$(stepName, Len(STEP_ATT_PDF)) = STEP_ATT_PDF)
+End Function
+
+' How many runs got stuck on this step of the email.
+Private Function StuckCount(txn As EmailTxn, ByVal stepName As String) As Long
+    Dim p As Long
+    p = InStr(1, txn.Stuck, "|" & stepName & "|")
+    Do While p > 0
+        StuckCount = StuckCount + 1
+        p = InStr(p + 1, txn.Stuck, "|" & stepName & "|")     ' (from the closing "|", which opens the next one)
+    Loop
+End Function
+
+' Where a run of an earlier version of this macro was cut short, worked out
+' from the files in the staging folder, as that version did not note its steps.
+Private Function StepFromFiles(ByVal txnDir As String) As String
+    Dim emailDir As String, attDir As String, f As Object, nm As String, k As Long, last As Long, original As String
+
+    On Error GoTo Done
+    If mFso.FileExists(txnDir & "\" & TXN_COMMITTED_FILE) Or _
+       mFso.FileExists(txnDir & "\" & TXN_COMMITTED_FILE & ".new") Then Exit Function
+    emailDir = txnDir & "\" & STAGE_EMAIL_DIR
+    attDir = txnDir & "\" & STAGE_ATT_DIR
+    If Not mFso.FileExists(emailDir & "\email.msg" & FLAG_SUFFIX) Then
+        StepFromFiles = STEP_OUTLOOK
+        Exit Function
+    End If
+    For Each f In mFso.GetFolder(attDir).Files                ' 001.docx, 001.docx.success, 001.docx.pdf ...
+        nm = f.Name
+        k = CLng(Val(nm))
+        If k > last Then last = k
+    Next
+    If last = 0 Then
+        If Not mFso.FileExists(emailDir & "\email.pdf" & FLAG_SUFFIX) Then StepFromFiles = STEP_EMAIL_PDF
+        Exit Function
+    End If
+    For Each f In mFso.GetFolder(attDir).Files                ' the last attachment: was it saved, and converted?
+        nm = f.Name
+        If CLng(Val(nm)) = last And Right$(nm, Len(FLAG_SUFFIX)) <> FLAG_SUFFIX Then
+            If Len(original) = 0 Or Len(nm) < Len(original) Then original = nm
+        End If
+    Next
+    If Len(original) = 0 Then Exit Function
+    If Not mFso.FileExists(attDir & "\" & original & FLAG_SUFFIX) Then
+        StepFromFiles = STEP_SAVE_ATT & last
+    ElseIf Not mFso.FileExists(attDir & "\" & original & ".pdf" & FLAG_SUFFIX) Then
+        Select Case ConversionKind(mFso.GetExtensionName(original))
+        Case CONV_NONE, CONV_PDF                              ' (nothing is made of these)
+        Case Else: StepFromFiles = STEP_ATT_PDF & last
+        End Select
+    End If
+Done:
 End Function
 
 Private Sub ResetTransaction(txn As EmailTxn)
@@ -986,6 +1186,8 @@ Private Sub ResetTransaction(txn As EmailTxn)
     txn.MsgFile = ""
     txn.PdfFile = ""
     txn.AttCount = 0
+    txn.TextOnly = False
+    txn.Stuck = ""
     txn.Problems = ""
     txn.Status = ""
     ClearTransactionAttachments
@@ -1018,16 +1220,67 @@ Private Sub StageEmail(ByVal it As Object, info As MailInfo, txn As EmailTxn, By
     End If
     If Len(problem) > 0 Then AddProblem txn, "The Outlook copy (.msg) could not be saved: " & problem
 
-    SetStep "Making the email PDF"
     If mNoWord Then
         AddProblem txn, "No email PDF: Microsoft Word is not available."
-    ElseIf ConvertWithRetry(CONV_EMAIL, it, info, "", pdfPath, relFolder) Then
+    ElseIf MakeEmailPdf(it, info, txn, relFolder, pdfPath) Then
         SetFileDate pdfPath, info.ItemDate
         txn.PdfFile = pdfPath
-    Else
-        AddProblem txn, "The email PDF could not be made in " & MAX_ATTEMPTS & " attempts."
     End If
 End Sub
+
+' The PDF of the email as it looks in Outlook - or, if Word cannot make that
+' one (it fails, or got stuck on it in this run or an earlier one), a simple
+' PDF with the email's details and its text.
+Private Function MakeEmailPdf(ByVal it As Object, info As MailInfo, txn As EmailTxn, ByVal relFolder As String, _
+                              ByVal pdfPath As String) As Boolean
+    Dim why As String, again As Boolean
+
+    If StuckCount(txn, STEP_EMAIL_PDF) > 0 Then
+        why = "Word " & STUCK_MARK & " in an earlier run"
+    ElseIf mSimplePdfs Then
+        why = "Word had got stuck on " & MAX_STUCK_IN_A_ROW & " emails in a row in this run"
+        again = True                                          ' (the cause is this PC today, not this email)
+    ElseIf Len(info.Html) > MAX_EMAIL_HTML Then
+        why = "it is too big for Word to lay out in full"
+    Else
+        SetStepNow "Making the email PDF"
+        NoteStep txn, STEP_EMAIL_PDF
+        Select Case ConvertWithRetry(CONV_EMAIL, it, info, "", pdfPath, relFolder)
+        Case RESULT_DONE
+            mStuckInRow = 0
+            MakeEmailPdf = True
+            Exit Function
+        Case RESULT_STUCK
+            why = "Word " & STUCK_MARK & " and was ended"
+            mStuckInRow = mStuckInRow + 1
+            If mStuckInRow >= MAX_STUCK_IN_A_ROW Then
+                mSimplePdfs = True
+                LogWarn "Word got stuck on " & mStuckInRow & " emails in a row, so the rest of this run makes simple " & _
+                        "PDFs of the emails' text. (Restart the PC before the next run; if it goes on, see README.md, " & _
+                        """If it gets stuck"".)"
+            End If
+        Case Else
+            why = "Word could not make the full version"
+            again = True
+        End Select
+    End If
+
+    If StuckCount(txn, STEP_TEXT_PDF) > 0 Then
+        AddProblem txn, "No email PDF: Word got stuck on it, and on the " & REDO_MARK & " with only its text as well. " & _
+                        "The .msg copy has the whole email."
+        Exit Function
+    End If
+    SetStepNow "Making a simple PDF of the email's text"
+    NoteStep txn, STEP_TEXT_PDF
+    If ConvertWithRetry(CONV_EMAIL_TEXT, it, info, txn.MsgFile, pdfPath, relFolder) = RESULT_DONE Then
+        txn.TextOnly = True
+        MakeEmailPdf = True
+        AddProblem txn, "The email PDF shows only the text (" & why & "); the .msg copy has the original look." & _
+                        IIf(again, " It is " & TRY_AGAIN_MARK & ".", "")
+    Else
+        AddProblem txn, "The email PDF could not be made (" & why & ")."
+    End If
+End Function
 
 ' Attachments -> staging: each original, plus a validated PDF version.
 Private Sub StageAttachments(ByVal it As Object, info As MailInfo, txn As EmailTxn, ByVal relFolder As String)
@@ -1064,10 +1317,17 @@ Private Sub StageAttachment(ByVal att As Object, ByVal position As Long, info As
     End If
 
     On Error GoTo Failed
+    If StuckCount(txn, STEP_SAVE_ATT & k) >= MAX_STUCK_OUTLOOK Then
+        mTxnAttFailed(k) = True
+        AddProblem txn, "Attachment not saved: " & nm & " (Outlook got stuck on it in " & MAX_STUCK_OUTLOOK & _
+                        " runs; the .msg copy has it)"
+        Exit Sub
+    End If
     ' a short plain name in staging (001.docx ...): quick to check, never too long;
     ' the real name is used in Email Files
-    staged = txn.Dir & "\" & STAGE_ATT_DIR & "\" & Right$("00" & k, 3) & AttachmentExtension(nm)
+    staged = txn.Dir & "\" & STAGE_ATT_DIR & "\" & IIf(k < 1000, Right$("00" & k, 3), CStr(k)) & AttachmentExtension(nm)
     SetStep "Saving attachment " & k & " of " & info.AttCount & ": " & nm
+    NoteStep txn, STEP_SAVE_ATT & k
     problem = SaveAttachmentCopy(att, staged)
     If Len(problem) = 0 And Not mFso.FileExists(staged) Then problem = "the file was not created"
     If Len(problem) > 0 Then
@@ -1114,24 +1374,39 @@ Private Sub StageAttachmentPdf(txn As EmailTxn, ByVal k As Long, info As MailInf
     Case Else
         If FileSizeOf(src) > MAX_CONVERT_MB * 1048576# Then
             LogInfo "Attachment too big to convert (over " & MAX_CONVERT_MB & " MB), kept as an original: " & mTxnAttName(k)
+        ElseIf IsTextOrHtml(src) And FileSizeOf(src) > MAX_TEXT_CONVERT_MB * 1048576# Then
+            LogInfo "Attachment too long to convert (a text file of over " & MAX_TEXT_CONVERT_MB & " MB), kept as an " & _
+                    "original: " & mTxnAttName(k)
+        ElseIf StuckCount(txn, STEP_ATT_PDF & k) > 0 Then
+            mTxnAttFailed(k) = True
+            AddProblem txn, "No PDF copy of attachment, as an earlier run got stuck on it (the original is kept): " & _
+                            mTxnAttName(k)
         Else
             pdfPath = src & ".pdf"
-            SetStep "Making a PDF copy of attachment " & k & " of " & info.AttCount & ": " & mTxnAttName(k)
-            If ConvertWithRetry(kind, dummy, info, src, pdfPath, relFolder) Then
+            SetStepNow "Making a PDF copy of attachment " & k & " of " & info.AttCount & ": " & mTxnAttName(k)
+            NoteStep txn, STEP_ATT_PDF & k
+            Select Case ConvertWithRetry(kind, dummy, info, src, pdfPath, relFolder)
+            Case RESULT_DONE
                 SetFileDate pdfPath, info.ItemDate
                 mTxnAttPdf(k) = pdfPath
                 mConverted = mConverted + 1
-            Else
+            Case RESULT_NOT_WANTED
+                ' kept as an original on purpose (the reason is in the log)
+            Case RESULT_STUCK
+                mTxnAttFailed(k) = True
+                AddProblem txn, "No PDF copy of attachment (its program got stuck on it, and was ended): " & mTxnAttName(k)
+            Case Else
                 mTxnAttFailed(k) = True
                 AddProblem txn, "No PDF copy of attachment: " & mTxnAttName(k)
-            End If
+            End Select
         End If
     End Select
 End Sub
 
-' Success: email PDF and everything else done.  Partial: email PDF done, but an
-' attachment or the .msg copy failed.  OriginalOnly: no email PDF, but the
-' .msg copy and/or attachments were saved.  "": nothing usable.
+' Success: email PDF and everything else done.  Partial: email PDF done, but
+' it shows only the text, or an attachment or the .msg copy failed.
+' OriginalOnly: no email PDF, but the .msg copy and/or attachments were
+' saved.  "": nothing usable.
 Private Function DecideStatus(txn As EmailTxn) As String
     Dim k As Long, anyAttachment As Boolean, attachmentFailed As Boolean
 
@@ -1140,7 +1415,7 @@ Private Function DecideStatus(txn As EmailTxn) As String
         If mTxnAttFailed(k) Then attachmentFailed = True
     Next
     If Len(txn.PdfFile) > 0 Then
-        If attachmentFailed Or Len(txn.MsgFile) = 0 Then
+        If attachmentFailed Or Len(txn.MsgFile) = 0 Or txn.TextOnly Then
             DecideStatus = "Partial"
         Else
             DecideStatus = "Success"
@@ -1213,29 +1488,62 @@ Private Function IsFlagged(ByVal path As String) As Boolean
     If Len(path) > 0 Then IsFlagged = mFso.FileExists(path) And mFso.FileExists(path & FLAG_SUFFIX)
 End Function
 
-Private Sub WriteTransactionInfo(txn As EmailTxn, info As MailInfo, ByVal relFolder As String)
+' What the staging folder says about its email.  NoteTransactionDetails adds the
+' sender and subject once they are read, NoteStep what is being done.
+Private Sub WriteTransactionInfo(txn As EmailTxn, ByVal entryId As String, ByVal relFolder As String)
     Dim ts As Object
     Set ts = mFso.CreateTextFile(txn.Dir & "\" & TXN_INFO_FILE, True, True)
-    ts.WriteLine "EntryID=" & info.EntryID
+    ts.WriteLine "EntryID=" & entryId
     ts.WriteLine "Runs=" & txn.Runs
-    ts.WriteLine "Date=" & IsoDateTime(info.ItemDate)
+    If Len(txn.Stuck) > 0 Then ts.WriteLine "Stuck=" & txn.Stuck
     ts.WriteLine "Folder=" & relFolder
-    ts.WriteLine "From=" & info.FromName & " <" & info.FromAddr & ">"
-    ts.WriteLine "Subject=" & info.Subject
     ts.WriteLine "Started=" & IsoDateTime(Now)
+    ts.WriteLine "Step=" & STEP_OUTLOOK
     ts.Close
 End Sub
 
-Private Sub ReadTransactionInfo(ByVal txnDir As String, entryId As String, runs As Long)
+Private Sub NoteTransactionDetails(txn As EmailTxn, info As MailInfo)
+    AddToTransactionInfo txn, "Date=" & IsoDateTime(info.ItemDate) & vbCrLf & _
+                              "From=" & OneLine(info.FromName & " <" & info.FromAddr & ">") & vbCrLf & _
+                              "Subject=" & OneLine(info.Subject)
+End Sub
+
+' Called just before anything that could get stuck (see NoteStuckStep).
+Private Sub NoteStep(txn As EmailTxn, ByVal stepName As String)
+    AddToTransactionInfo txn, "Step=" & stepName
+End Sub
+
+Private Sub AddToTransactionInfo(txn As EmailTxn, ByVal text As String)
+    Dim ts As Object
+    On Error Resume Next                                      ' (a note only: never a reason to fail)
+    Set ts = mFso.OpenTextFile(txn.Dir & "\" & TXN_INFO_FILE, 8, True, -1)   ' 8 = append, -1 = Unicode
+    ts.WriteLine text
+    ts.Close
+End Sub
+
+Private Function OneLine(ByVal s As String) As String
+    OneLine = Trim$(Replace(Replace(Replace(s, vbCr, " "), vbLf, " "), vbTab, " "))
+End Function
+
+' lastStep is the step that was noted last ("" if the folder was made by an
+' earlier version of this macro), stuck the steps gone around so far.
+Private Sub ReadTransactionInfo(ByVal txnDir As String, entryId As String, runs As Long, lastStep As String, _
+                                stuck As String, subj As String)
     Dim ts As Object, rowText As String
     entryId = ""
     runs = 0
+    lastStep = ""
+    stuck = ""
+    subj = ""
     On Error GoTo Done
     Set ts = mFso.OpenTextFile(txnDir & "\" & TXN_INFO_FILE, 1, False, -1)
     Do Until ts.AtEndOfStream
         rowText = ts.ReadLine
-        If Left$(rowText, 8) = "EntryID=" Then entryId = Mid$(rowText, 9)
+        If Left$(rowText, 8) = "EntryID=" And Len(entryId) = 0 Then entryId = Mid$(rowText, 9)
         If Left$(rowText, 5) = "Runs=" Then runs = CLng(Val(Mid$(rowText, 6)))
+        If Left$(rowText, 5) = "Step=" Then lastStep = Mid$(rowText, 6)
+        If Left$(rowText, 6) = "Stuck=" Then stuck = Mid$(rowText, 7)
+        If Left$(rowText, 8) = "Subject=" Then subj = Mid$(rowText, 9)
     Loop
     ts.Close
 Done:
@@ -1369,6 +1677,7 @@ End Function
 ' it comes round again.
 Private Sub CleanStagingArea(ByVal rollBack As Boolean)
     Dim f As Object, paths As Collection, p As Variant, eid As String, runs As Long, done As Boolean
+    Dim lastStep As String, stuck As String, subj As String
 
     If Not mFso.FolderExists(mStagingRoot) Then Exit Sub
     Set paths = New Collection
@@ -1379,7 +1688,7 @@ Private Sub CleanStagingArea(ByVal rollBack As Boolean)
 Listed:
     On Error GoTo 0
     For Each p In paths
-        ReadTransactionInfo CStr(p), eid, runs
+        ReadTransactionInfo CStr(p), eid, runs, lastStep, stuck, subj
         done = False
         If Len(eid) > 0 Then
             If mExported.Exists(eid) Then
@@ -1596,6 +1905,7 @@ End Function
 '      attached emails    -> opened from the .msg copy and treated like an email
 '      PDFs               -> used directly
 '      anything else      -> kept as it is (pictures, archives ...)
+'      an email Word cannot lay out -> a simple page with its details and text
 '  Plus the COM life-cycle: start each program once, restart it every
 '  RESTART_APPS_EVERY files or after a crash, and close it at the end.
 '==============================================================================
@@ -1620,7 +1930,7 @@ Private Function ConversionKind(ByVal ext As String) As Long
     End If
 End Function
 
-' One conversion attempt.  Returns RESULT_DONE, RESULT_FAILED or RESULT_GIVE_UP.
+' One conversion attempt.  Returns one of the RESULT_... codes.
 Private Function ConvertOnce(ByVal kind As Long, ByVal it As Object, info As MailInfo, ByVal src As String, _
                              ByVal dst As String, ByVal relFolder As String) As Long
     If Not mTestHooks Is Nothing Then                         ' (the automated tests: no Word there)
@@ -1629,9 +1939,11 @@ Private Function ConvertOnce(ByVal kind As Long, ByVal it As Object, info As Mai
     End If
     Select Case kind
     Case CONV_EMAIL
-        If RenderItemToPdf(it, info, dst, relFolder) Then ConvertOnce = RESULT_DONE Else ConvertOnce = RESULT_FAILED
+        ConvertOnce = RenderItemToPdf(it, info, dst, relFolder)
+    Case CONV_EMAIL_TEXT
+        ConvertOnce = RenderTextToPdf(it, info, src, dst, relFolder)
     Case CONV_MSG
-        If RenderMsgFileToPdf(src, dst, relFolder) Then ConvertOnce = RESULT_DONE Else ConvertOnce = RESULT_FAILED
+        ConvertOnce = RenderMsgFileToPdf(src, dst, relFolder)
     Case CONV_WORD
         If BLOCK_REMOTE_CONTENT And IsHtmlFile(src) Then
             ConvertOnce = CleanHtmlToPdf(src, dst)
@@ -1653,6 +1965,10 @@ Private Function IsHtmlFile(ByVal path As String) As Boolean
     End Select
 End Function
 
+Private Function IsTextOrHtml(ByVal path As String) As Boolean
+    IsTextOrHtml = IsHtmlFile(path) Or LCase$(mFso.GetExtensionName(path)) = "txt"
+End Function
+
 ' An HTML attachment goes to Word only as a copy with everything removed that
 ' would make Word fetch something from the internet or a network share, as
 ' for the email itself.  The page's bytes are kept as they are (whatever its
@@ -1672,7 +1988,7 @@ Private Function CleanHtmlToPdf(ByVal src As String, ByVal dst As String) As Lon
         LogInfo "A UTF-16 HTML attachment is kept as an original only (it cannot be checked for remote content)."
         Exit Function
     End If
-    text = RemoveRemoteContent(text)
+    text = RemoveRemoteContent(RemoveLiveParts(text))
     n = Len(text)
     If n = 0 Then Exit Function
     ReDim bytes(0 To n - 1)
@@ -1700,9 +2016,10 @@ End Function
 ' An email that came as an attachment: open the .msg COPY that was saved to
 ' staging (not anything in the mailbox) and make a PDF of it.
 Private Function RenderMsgFileToPdf(ByVal msgPath As String, ByVal pdfPath As String, _
-                                    ByVal relFolder As String) As Boolean
-    Dim sh As Object, info As MailInfo, ok As Boolean, tempDir As String, tempCopy As String
+                                    ByVal relFolder As String) As Long
+    Dim sh As Object, info As MailInfo, result As Long, tempDir As String, tempCopy As String
 
+    result = RESULT_FAILED
     On Error GoTo Failed
     ' Outlook may keep a file it opened locked for a while, so it opens a
     ' throw-away copy; the staged .msg itself stays free to be committed.
@@ -1711,13 +2028,13 @@ Private Function RenderMsgFileToPdf(ByVal msgPath As String, ByVal pdfPath As St
     mFso.CopyFile msgPath, tempCopy, True
     Set sh = OutlookSession().OpenSharedItem(tempCopy)     ' opens the file on disk, not a mailbox item
     ReadMailInfo sh, info
-    ok = RenderItemToPdf(sh, info, pdfPath, relFolder & " (attached email)")
+    result = RenderItemToPdf(sh, info, pdfPath, relFolder & " (attached email)")
 CleanUp:
     On Error Resume Next
     If Not sh Is Nothing Then sh.Close OL_DISCARD
     Set sh = Nothing
     If Len(tempDir) > 0 Then DeleteFolderQuietly tempDir     ' (if still locked, the end of the run removes it)
-    RenderMsgFileToPdf = ok
+    RenderMsgFileToPdf = result
     Exit Function
 Failed:
     LogWarn "Attached email could not be made into a PDF: " & mFso.GetFileName(msgPath) & " (" & Err.Description & ")"
@@ -1725,9 +2042,10 @@ Failed:
 End Function
 
 Private Function RenderItemToPdf(ByVal it As Object, info As MailInfo, ByVal pdfPath As String, _
-                                 ByVal folderLabel As String) As Boolean
-    Dim work As String, ok As Boolean
+                                 ByVal folderLabel As String) As Long
+    Dim work As String, result As Long
 
+    RenderItemToPdf = RESULT_FAILED
     If Not EnsureWord() Then Exit Function
     work = NewWorkFolder()
     If Len(work) = 0 Then Exit Function
@@ -1735,32 +2053,201 @@ Private Function RenderItemToPdf(ByVal it As Object, info As MailInfo, ByVal pdf
     If info.BodyFormat = OL_FORMAT_RTF Or info.BodyFormat = 0 Then
         ' Rich-text email (or one whose format cannot be told): Outlook's own .rtf
         ' copy, which Word reads natively (pictures included)
-        ok = RenderViaOutlookCopy(it, info, work, pdfPath, folderLabel, OL_RTF)
-        If Not ok And info.BodyFormat = 0 Then ok = RenderViaHtml(it, info, work, pdfPath, folderLabel)
+        result = RenderViaOutlookCopy(it, info, work, pdfPath, folderLabel, OL_RTF)
+        If result = RESULT_FAILED And info.BodyFormat = 0 Then result = RenderViaHtml(it, info, work, pdfPath, folderLabel)
     ElseIf Len(info.Html) = 0 And info.ItemClass <> OL_MAIL And info.ItemClass <> OL_POST And _
            Not BLOCK_REMOTE_CONTENT Then
         ' Meeting requests, read receipts and the like: Outlook's own layout shows their details
-        ok = RenderViaOutlookCopy(it, info, work, pdfPath, folderLabel, OL_MHTML)
-        If Not ok Then ok = RenderViaHtml(it, info, work, pdfPath, folderLabel)
+        result = RenderViaOutlookCopy(it, info, work, pdfPath, folderLabel, OL_MHTML)
+        If result = RESULT_FAILED Then result = RenderViaHtml(it, info, work, pdfPath, folderLabel)
     Else
-        ok = RenderViaHtml(it, info, work, pdfPath, folderLabel)
+        result = RenderViaHtml(it, info, work, pdfPath, folderLabel)
         ' Outlook's web copy cannot be cleaned of remote pictures, so it is only a fallback
         ' when those may be downloaded.
-        If Not ok And Not BLOCK_REMOTE_CONTENT Then ok = RenderViaOutlookCopy(it, info, work, pdfPath, folderLabel, OL_MHTML)
+        If result = RESULT_FAILED And Not BLOCK_REMOTE_CONTENT Then
+            result = RenderViaOutlookCopy(it, info, work, pdfPath, folderLabel, OL_MHTML)
+        End If
     End If
     DeleteFolderQuietly work
-    RenderItemToPdf = ok
+    RenderItemToPdf = result
+End Function
+
+' The simple PDF of an email, for when Word cannot make the full one: its
+' details and its text - no tables, pictures or styles, so nothing in it that
+' Word could get stuck on.  msgPath is its .msg copy ("" if there is none).
+Private Function RenderTextToPdf(ByVal it As Object, info As MailInfo, ByVal msgPath As String, _
+                                 ByVal pdfPath As String, ByVal folderLabel As String) As Long
+    Dim work As String, htmPath As String, result As Long
+
+    result = RESULT_FAILED
+    RenderTextToPdf = result
+    If Not EnsureWord() Then Exit Function
+    work = NewWorkFolder()
+    If Len(work) = 0 Then Exit Function
+    On Error GoTo Failed
+    htmPath = work & "\text.htm"
+    WriteUtf8File htmPath, BuildTextHtml(it, info, msgPath, folderLabel)
+    result = EmailToPdf(htmPath, pdfPath, info, folderLabel, KIND_EMAIL_HTML)
+CleanUp:
+    On Error Resume Next
+    DeleteFolderQuietly work
+    RenderTextToPdf = result
+    Exit Function
+Failed:
+    LogWarn "Could not prepare the email's text for a simple PDF: " & Err.Description
+    Resume CleanUp
+End Function
+
+Private Function BuildTextHtml(ByVal it As Object, info As MailInfo, ByVal msgPath As String, _
+                               ByVal folderLabel As String) As String
+    Dim text As String, cut As Boolean
+
+    If Len(info.Html) > 0 Then
+        text = SimpleHtmlText(info.Html)                      ' (needs nothing from Outlook)
+    Else
+        text = PlainBody(it, info)                            ' READ-ONLY ("" for a rich-text email)
+        If Len(text) = 0 Then text = BodyOfMsgCopy(msgPath)
+        cut = (Len(text) > MAX_SIMPLE_TEXT)
+        If cut Then text = Left$(text, MAX_SIMPLE_TEXT)
+        text = Replace(Replace(HtmlEscape(text), vbCrLf, vbLf), vbCr, vbLf)
+        text = Replace(text, vbLf, "<br>" & vbCrLf)
+        If cut Then text = text & TextCutNote()
+    End If
+    BuildTextHtml = "<html><head><meta charset=""utf-8""></head><body>" & EmailHeaderHtml(info, folderLabel) & _
+                    "<p style=""font-family:Calibri,Arial,sans-serif;font-size:9pt;color:#777777"">(Only the text of " & _
+                    "this email is shown here. Its .msg copy, next to this PDF, has it exactly as it was.)</p>" & _
+                    "<p style=""font-family:Calibri,Arial,sans-serif;font-size:11pt"">" & text & "</p></body></html>"
+End Function
+
+Private Function TextCutNote() As String
+    TextCutNote = "<br><br>... (this email goes on: see its .msg copy)"
+End Function
+
+' The plain text of a rich-text email, from its .msg copy (of our own copy any
+' body may be read - see ReadMailInfo).
+Private Function BodyOfMsgCopy(ByVal msgPath As String) As String
+    Dim sh As Object, work As String, text As String
+    If Len(msgPath) = 0 Then Exit Function
+    On Error GoTo Failed
+    work = NewWorkFolder()
+    mFso.CopyFile msgPath, work & "\text.msg", True
+    Set sh = OutlookSession().OpenSharedItem(work & "\text.msg")   ' READ-ONLY: our own copy of the email file
+    text = CStr(GetProp(sh, "Body", ""))                      ' READ-ONLY (likewise)
+CleanUp:
+    On Error Resume Next
+    If Not sh Is Nothing Then sh.Close OL_DISCARD
+    Set sh = Nothing
+    If Len(work) > 0 Then DeleteFolderQuietly work            ' (if still locked, the end of the run removes it)
+    BodyOfMsgCopy = text
+    Exit Function
+Failed:
+    LogWarn "The text of the .msg copy could not be read (" & Err.Description & ")."
+    Resume CleanUp
+End Function
+
+' The text of an HTML page as the simplest HTML: lines with <br> between, and
+' nothing else.  (Characters written as &nbsp; or &#8217; stay as they are.)
+' Whatever is wrong with the page - tags or comments that never end - none of
+' its text may get lost: this is what an email Word cannot lay out comes down to.
+Private Function SimpleHtmlText(ByVal html As String) As String
+    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, tagName As String
+    Dim total As Long, breaks As Long, chunk As String, low As String
+
+    low = LCase$(html)
+    ReDim pieces(0 To 255)
+    breaks = 2                                                ' (no empty lines at the start)
+    pos = 1
+    Do While pos <= Len(html)
+        start = NextTag(html, pos)                            ' (behind the end if there is none)
+        If start > pos Then
+            chunk = Replace(Mid$(html, pos, start - pos), "<", "&lt;")
+            If Len(Trim$(Replace(Replace(Replace(Replace(chunk, vbCr, " "), vbLf, " "), vbTab, " "), "&nbsp;", " "))) > 0 Then
+                breaks = 0
+                If total + Len(chunk) > MAX_SIMPLE_TEXT Then
+                    AddPiece pieces, count, Left$(chunk, MAX_SIMPLE_TEXT - total) & TextCutNote()
+                    Exit Do
+                End If
+                AddPiece pieces, count, chunk
+                total = total + Len(chunk)
+            ElseIf breaks = 0 Then
+                AddPiece pieces, count, " "
+            End If
+        End If
+        If start > Len(html) Then Exit Do
+        If Mid$(html, start, 4) = "<!--" Then                 ' a comment, also <!--[if mso]> ... <![endif]-->
+            finish = InStr(start + 4, html, "-->")
+            If finish = 0 Then pos = start + 4 Else pos = finish + 3
+        Else
+            finish = InStr(start, html, ">")
+            If finish = 0 Then Exit Do                        ' (the page ends inside a tag)
+            tagName = TagNameOf(Mid$(html, start, IIf(finish - start > 40, 40, finish - start + 1)))
+            pos = finish + 1
+            Select Case tagName
+            Case "style", "script", "title", "xml", "select"
+                If Mid$(html, finish - 1, 1) <> "/" Then pos = AfterClosingTag(low, tagName, pos)
+            Case "br", "p", "/p", "div", "/div", "tr", "/tr", "table", "/table", "li", "/ul", "/ol", "blockquote", _
+                 "/blockquote", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "/h1", "/h2", "/h3", "/h4", "/h5", "/h6", _
+                 "center", "/center", "dt", "dd", "pre", "/pre", "address", "article", "section", "caption"
+                If breaks < 2 And (breaks = 0 Or tagName = "br" Or tagName = "p" Or tagName = "/p") Then
+                    AddPiece pieces, count, "<br>" & vbCrLf
+                    breaks = breaks + 1
+                End If
+                If tagName = "li" Then AddPiece pieces, count, "- "
+            Case "td", "/td", "th", "/th"
+                If breaks = 0 Then AddPiece pieces, count, " &nbsp; "
+            End Select
+        End If
+    Loop
+    If count = 0 Then Exit Function
+    ReDim Preserve pieces(0 To count - 1)
+    SimpleHtmlText = Join(pieces, "")
+End Function
+
+' Where the next tag or comment starts ("<" and a letter, "/", "!" or "?" -
+' not the one in "a < b"), or the end of the page + 1.
+Private Function NextTag(ByVal html As String, ByVal pos As Long) As Long
+    Dim p As Long
+    p = InStr(pos, html, "<")
+    Do While p > 0
+        If Mid$(html, p + 1, 1) Like "[A-Za-z/!?]" Then
+            NextTag = p
+            Exit Function
+        End If
+        p = InStr(p + 1, html, "<")
+    Loop
+    NextTag = Len(html) + 1
+End Function
+
+' "<TD class=x>" -> "td", "</p>" -> "/p".
+Private Function TagNameOf(ByVal tag As String) As String
+    Dim i As Long, ch As String
+    tag = LCase$(Mid$(tag, 2))
+    For i = 1 To Len(tag)
+        ch = Mid$(tag, i, 1)
+        If Not (ch Like "[a-z0-9]" Or (i = 1 And ch = "/")) Then Exit For
+    Next
+    TagNameOf = Left$(tag, i - 1)
+End Function
+
+' Where the text goes on after </tagName>, from position pos (pos itself if it
+' is never closed).  low is the page in lower case.
+Private Function AfterClosingTag(low As String, ByVal tagName As String, ByVal pos As Long) As Long
+    Dim p As Long
+    p = InStr(pos, low, "</" & tagName)
+    If p > 0 Then p = InStr(p, low, ">")
+    If p = 0 Then AfterClosingTag = pos Else AfterClosingTag = p + 1
 End Function
 
 ' The email's HTML with a header block added, remote content removed and the
 ' pictures that belong in the text saved next to it.
 Private Function RenderViaHtml(ByVal it As Object, info As MailInfo, ByVal work As String, _
-                               ByVal pdfPath As String, ByVal folderLabel As String) As Boolean
+                               ByVal pdfPath As String, ByVal folderLabel As String) As Long
     Dim htmPath As String
+    RenderViaHtml = RESULT_FAILED
     On Error GoTo Failed
     htmPath = work & "\email.htm"
     WriteUtf8File htmPath, BuildEmailHtml(it, info, folderLabel, work)
-    RenderViaHtml = (EmailToPdf(htmPath, pdfPath, info, folderLabel, KIND_EMAIL_HTML) = RESULT_DONE)
+    RenderViaHtml = EmailToPdf(htmPath, pdfPath, info, folderLabel, KIND_EMAIL_HTML)
     Exit Function
 Failed:
     LogWarn "Could not prepare the email for its PDF: " & Err.Description
@@ -1770,15 +2257,16 @@ End Function
 ' which already starts with the From / Sent / To / Subject lines.
 Private Function RenderViaOutlookCopy(ByVal it As Object, info As MailInfo, ByVal work As String, _
                                       ByVal pdfPath As String, ByVal folderLabel As String, _
-                                      ByVal format As Long) As Boolean
+                                      ByVal format As Long) As Long
     Dim copyPath As String, problem As String
+    RenderViaOutlookCopy = RESULT_FAILED
     If format = OL_RTF Then copyPath = work & "\email.rtf" Else copyPath = work & "\email.mht"
     problem = SaveItemCopy(it, copyPath, format)
     If Len(problem) > 0 Then
         LogWarn "Outlook could not save a copy of the email for its PDF: " & problem
         Exit Function
     End If
-    RenderViaOutlookCopy = (EmailToPdf(copyPath, pdfPath, info, folderLabel, KIND_EMAIL_MHT) = RESULT_DONE)
+    RenderViaOutlookCopy = EmailToPdf(copyPath, pdfPath, info, folderLabel, KIND_EMAIL_MHT)
 End Function
 
 Private Function EmailToPdf(ByVal srcPath As String, ByVal pdfPath As String, info As MailInfo, _
@@ -1804,7 +2292,9 @@ Private Function BuildEmailHtml(ByVal it As Object, info As MailInfo, ByVal fold
                "<div style=""font-family:Consolas,'Courier New',monospace;font-size:10pt"">" & _
                Replace(body, vbLf, "<br>" & vbCrLf) & "</div></body></html>"
     End If
+    html = RemoveLiveParts(html)
     html = UseLocalInlineImages(it, html, work)
+    html = BlankMissingPictures(html)
     If BLOCK_REMOTE_CONTENT Then html = RemoveRemoteContent(html)
     html = DeclareUtf8(html)
 
@@ -1843,6 +2333,39 @@ Private Function UseLocalInlineImages(ByVal it As Object, ByVal html As String, 
     Next
 Done:
     UseLocalInlineImages = html
+End Function
+
+' A picture the email names (src="cid:...") but does not have: Word would go
+' looking for it, so it is left out.
+Private Function BlankMissingPictures(ByVal html As String) As String
+    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, before As String, low As String
+
+    BlankMissingPictures = html
+    If InStr(1, LCase$(html), "cid:") = 0 Then Exit Function
+    html = RemoveTags(html, "img", False, "cid:")
+    low = LCase$(html)
+    ReDim pieces(0 To 15)                                     ' (what is left: backgrounds, VML pictures ...)
+    pos = 1
+    Do
+        start = InStr(pos, low, "cid:")
+        If start = 0 Then Exit Do
+        If start = 1 Then Exit Do
+        before = Mid$(html, start - 1, 1)
+        finish = start + 4
+        If before = """" Or before = "'" Or before = "=" Or before = "(" Then   ' (not in the middle of the text)
+            Do While finish <= Len(html)
+                If InStr(1, """'> )" & vbCr & vbLf, Mid$(html, finish, 1)) > 0 Then Exit Do
+                finish = finish + 1
+            Loop
+            AddPiece pieces, count, Mid$(html, pos, start - pos)
+        Else
+            AddPiece pieces, count, Mid$(html, pos, finish - pos)
+        End If
+        pos = finish
+    Loop
+    AddPiece pieces, count, Mid$(html, pos)
+    ReDim Preserve pieces(0 To count - 1)
+    BlankMissingPictures = Join(pieces, "")
 End Function
 
 Private Function EmailHeaderHtml(info As MailInfo, ByVal folderLabel As String) As String
@@ -1904,6 +2427,13 @@ Private Function WordFileToPdf(ByVal srcPath As String, ByVal pdfPath As String,
                                ByVal kind As Long) As Long
     Dim doc As Object, errNum As Long, errText As String
 
+    If kind = KIND_ATTACHMENT Then
+        If IsEncryptedOfficeFile(srcPath) Then                ' (opening it could wait for a password or a sign-in)
+            LogInfo "Password- or rights-protected document, kept as an original: " & mFso.GetFileName(srcPath)
+            WordFileToPdf = RESULT_GIVE_UP
+            Exit Function
+        End If
+    End If
     If Not EnsureWord() Then
         WordFileToPdf = RESULT_GIVE_UP
         Exit Function
@@ -1954,7 +2484,10 @@ CleanUp:
     If Not doc Is Nothing Then doc.Close WD_DO_NOT_SAVE
     Set doc = Nothing
     LogWarn "Word could not convert " & mFso.GetFileName(srcPath) & ": " & errText
-    If AppHasGone(errNum) Then QuitWord
+    If AppHasGone(errNum) Then
+        mAppGone = True
+        QuitWord
+    End If
     WordFileToPdf = FailureKind(errNum, errText)
 End Function
 
@@ -1965,8 +2498,10 @@ Private Sub SetDocProperty(ByVal doc As Object, ByVal propName As String, ByVal 
 End Sub
 
 ' Narrow margins, and shrink pictures / fixed-width tables wider than the page.
+' (Each one Word looks at takes time, so in a page with very many only the
+' first MAX_FIT_OBJECTS are looked at.)
 Private Sub FitToPage(ByVal doc As Object)
-    Dim usable As Single, shp As Object, tbl As Object
+    Dim usable As Single, shp As Object, tbl As Object, n As Long
 
     On Error Resume Next
     With doc.PageSetup
@@ -1978,12 +2513,17 @@ Private Sub FitToPage(ByVal doc As Object)
     End With
     If usable <= 0 Then Exit Sub
     For Each shp In doc.InlineShapes
+        n = n + 1
+        If n > MAX_FIT_OBJECTS Then Exit For
         If shp.Width > usable Then
             shp.LockAspectRatio = MSO_TRUE
             shp.Width = usable
         End If
     Next
+    n = 0
     For Each tbl In doc.Tables
+        n = n + 1
+        If n > MAX_FIT_OBJECTS Then Exit For
         If tbl.PreferredWidthType = WD_WIDTH_POINTS Then
             If tbl.PreferredWidth > usable Then
                 tbl.PreferredWidthType = WD_WIDTH_PERCENT
@@ -1998,8 +2538,13 @@ End Sub
 '------------------------------------------------------------------------------
 
 Private Function ExcelFileToPdf(ByVal srcPath As String, ByVal pdfPath As String) As Long
-    Dim wb As Object, errNum As Long, errText As String
+    Dim wb As Object, errNum As Long, errText As String, pages As Double
 
+    If IsEncryptedOfficeFile(srcPath) Then                    ' (opening it could wait for a password or a sign-in)
+        LogInfo "Password- or rights-protected workbook, kept as an original: " & mFso.GetFileName(srcPath)
+        ExcelFileToPdf = RESULT_GIVE_UP
+        Exit Function
+    End If
     If Not EnsureExcel() Then
         ExcelFileToPdf = RESULT_GIVE_UP
         Exit Function
@@ -2008,6 +2553,15 @@ Private Function ExcelFileToPdf(ByVal srcPath As String, ByVal pdfPath As String
     ' read-only, links not updated, macros off, dummy password so a protected file fails instead of asking
     Set wb = mExcel.Workbooks.Open(FileName:=srcPath, UpdateLinks:=0, ReadOnly:=True, Password:=NO_PASSWORD, _
              IgnoreReadOnlyRecommended:=True, Notify:=False, AddToMru:=False)
+    pages = WorkbookPages(wb)
+    If pages > MAX_EXCEL_PAGES Then
+        LogInfo "Workbook kept as an original only - its PDF would have about " & Format$(pages, "#,##0") & _
+                " pages (MAX_EXCEL_PAGES = " & MAX_EXCEL_PAGES & "): " & mFso.GetFileName(srcPath)
+        wb.Close SaveChanges:=False
+        Set wb = Nothing
+        ExcelFileToPdf = RESULT_NOT_WANTED
+        Exit Function
+    End If
     wb.ExportAsFixedFormat Type:=XL_TYPE_PDF, Filename:=pdfPath, Quality:=0, IncludeDocProperties:=True, _
         IgnorePrintAreas:=False, OpenAfterPublish:=False
     wb.Close SaveChanges:=False
@@ -2024,8 +2578,59 @@ CleanUp:
     On Error Resume Next
     If Not wb Is Nothing Then wb.Close SaveChanges:=False
     LogWarn "Excel could not convert " & mFso.GetFileName(srcPath) & ": " & errText
-    If AppHasGone(errNum) Then QuitExcel
+    If AppHasGone(errNum) Then
+        mAppGone = True
+        QuitExcel
+    End If
     ExcelFileToPdf = FailureKind(errNum, errText)
+End Function
+
+' About how many pages the PDF of a workbook would have.  A sheet that is
+' formatted far beyond its data (borders down to the last row, say) would fill
+' thousands of empty pages, so there the data becomes the print area first -
+' in our own read-only copy, which is never saved.
+Private Function WorkbookPages(ByVal wb As Object) As Double
+    Dim ws As Object, n As Double, area As String, lastRow As Long, lastCol As Long, found As Object
+
+    On Error Resume Next
+    For Each ws In wb.Worksheets
+        If ws.Visible = XL_VISIBLE Then
+            n = RangePages(ws.UsedRange)
+            If n > 50 Then
+                area = ""
+                area = ws.PageSetup.PrintArea
+                If Len(area) > 0 Then
+                    n = RangePages(ws.Range(area))
+                Else
+                    lastRow = 0
+                    lastCol = 0
+                    Set found = Nothing
+                    Set found = ws.Cells.Find(What:="*", LookIn:=XL_FORMULAS, LookAt:=XL_PART, _
+                                SearchOrder:=XL_BY_ROWS, SearchDirection:=XL_PREVIOUS)
+                    If Not found Is Nothing Then lastRow = found.Row
+                    Set found = Nothing
+                    Set found = ws.Cells.Find(What:="*", LookIn:=XL_FORMULAS, LookAt:=XL_PART, _
+                                SearchOrder:=XL_BY_COLUMNS, SearchDirection:=XL_PREVIOUS)
+                    If Not found Is Nothing Then lastCol = found.Column
+                    If lastRow > 0 And lastCol > 0 Then
+                        Err.Clear
+                        ws.PageSetup.PrintArea = ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, lastCol)).Address
+                        If Err.Number = 0 Then n = RangePages(ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, lastCol)))
+                    End If
+                End If
+            End If
+            WorkbookPages = WorkbookPages + n
+        End If
+    Next
+End Function
+
+' A range on Letter or A4 pages, by its size in points.
+Private Function RangePages(ByVal r As Object) As Double
+    Dim a As Object
+    On Error Resume Next
+    For Each a In r.Areas
+        RangePages = RangePages + (Int(a.Height / 690) + 1) * (Int(a.Width / 510) + 1)
+    Next
 End Function
 
 Private Function PowerPointFileToPdf(ByVal srcPath As String, ByVal pdfPath As String) As Long
@@ -2059,7 +2664,10 @@ CleanUp:
     On Error Resume Next
     If Not pres Is Nothing Then pres.Close
     LogWarn "PowerPoint could not convert " & mFso.GetFileName(srcPath) & ": " & errText
-    If AppHasGone(errNum) Then QuitPowerPoint
+    If AppHasGone(errNum) Then
+        mAppGone = True
+        QuitPowerPoint
+    End If
     PowerPointFileToPdf = FailureKind(errNum, errText)
 End Function
 
@@ -2096,12 +2704,14 @@ End Function
 '------------------------------------------------------------------------------
 
 Private Function EnsureWord() As Boolean
+    Dim stepBefore As String
     If mNoWord Then Exit Function
     If Not mWord Is Nothing Then
         EnsureWord = True
         Exit Function
     End If
-    SetStep "Starting Microsoft Word"
+    stepBefore = mStepText
+    SetStepNow "Starting Microsoft Word"
     On Error Resume Next
     Set mWord = NewObject("Word.Application")
     If mWord Is Nothing Then Exit Function
@@ -2120,6 +2730,7 @@ Private Function EnsureWord() As Boolean
     mWord.AutomationSecurity = MSO_FORCE_DISABLE_MACROS       ' never run macros in attachments
     On Error GoTo 0
     mWordUses = 0
+    If Len(stepBefore) > 0 Then SetStepNow stepBefore
     EnsureWord = True
 End Function
 
@@ -2146,12 +2757,14 @@ Private Sub QuitWord()
 End Sub
 
 Private Function EnsureExcel() As Boolean
+    Dim stepBefore As String
     If Not mExcel Is Nothing Then
         EnsureExcel = True
         Exit Function
     End If
     On Error Resume Next
-    SetStep "Starting Microsoft Excel"
+    stepBefore = mStepText
+    SetStepNow "Starting Microsoft Excel"
     Set mExcel = NewObject("Excel.Application")            ' Excel always starts a new, hidden copy
     If mExcel Is Nothing Then Exit Function
     mExcelShared = mExcel.Visible Or (mExcel.Workbooks.Count > 0)
@@ -2165,6 +2778,7 @@ Private Function EnsureExcel() As Boolean
     mExcel.AutomationSecurity = MSO_FORCE_DISABLE_MACROS
     On Error GoTo 0
     mExcelUses = 0
+    If Len(stepBefore) > 0 Then SetStepNow stepBefore
     EnsureExcel = True
 End Function
 
@@ -2185,6 +2799,7 @@ Private Sub QuitExcel()
 End Sub
 
 Private Function EnsurePowerPoint() As Boolean
+    Dim stepBefore As String
     If Not mPowerPoint Is Nothing Then
         EnsurePowerPoint = True
         Exit Function
@@ -2193,7 +2808,8 @@ Private Function EnsurePowerPoint() As Boolean
     ' PowerPoint runs only once per PC: if you have it open, use it but never close it.
     Set mPowerPoint = GetObject(, "PowerPoint.Application")
     mPowerPointShared = Not (mPowerPoint Is Nothing)
-    If mPowerPoint Is Nothing Then SetStep "Starting Microsoft PowerPoint"
+    stepBefore = mStepText
+    If mPowerPoint Is Nothing Then SetStepNow "Starting Microsoft PowerPoint"
     If mPowerPoint Is Nothing Then Set mPowerPoint = NewObject("PowerPoint.Application")
     If mPowerPoint Is Nothing Then Exit Function
     mPowerPointOldSecurity = mPowerPoint.AutomationSecurity
@@ -2201,6 +2817,7 @@ Private Function EnsurePowerPoint() As Boolean
     mPowerPoint.AutomationSecurity = MSO_FORCE_DISABLE_MACROS
     On Error GoTo 0
     mPowerPointUses = 0
+    If Len(stepBefore) > 0 Then SetStepNow stepBefore
     EnsurePowerPoint = True
 End Function
 
@@ -2234,7 +2851,7 @@ End Sub
 
 Private Sub RestartAppFor(ByVal kind As Long)
     Select Case kind
-    Case CONV_EMAIL, CONV_MSG, CONV_WORD: QuitWord
+    Case CONV_EMAIL, CONV_EMAIL_TEXT, CONV_MSG, CONV_WORD: QuitWord
     Case CONV_EXCEL: QuitExcel
     Case CONV_POWERPOINT: QuitPowerPoint
     End Select
@@ -2250,6 +2867,25 @@ End Sub
 '  HTML clean-up (plain string handling, no regular expressions needed)
 '------------------------------------------------------------------------------
 
+' Forms, players and programs in a page: Word makes a live control of each,
+' which is slow and can stop to ask something.  (What a form says stays,
+' except the choices of its lists.)
+Private Function RemoveLiveParts(ByVal html As String) As String
+    Dim t As Variant, low As String
+    low = LCase$(html)                                        ' (many times faster to search than ignoring case)
+    html = RemoveElements(html, "script")
+    html = RemoveElements(html, "select")
+    For Each t In Array("form", "input", "button", "textarea", "fieldset", "isindex", "object", "embed", "applet", _
+                        "param", "audio", "video", "source", "track", "canvas", "iframe", "frame", "bgsound")
+        If InStr(1, low, "<" & t) > 0 Then
+            html = RemoveTags(html, CStr(t), False)
+            html = RemoveTags(html, "/" & t, False)
+        End If
+    Next
+    If InStr(1, low, "refresh") > 0 Then html = RemoveTags(html, "meta", False, "refresh")   ' (sends the reader to another page)
+    RemoveLiveParts = html
+End Function
+
 ' Removes everything that would make Word fetch something from outside the
 ' email - the internet or a network share: remote pictures (also VML ones),
 ' style sheets, scripts, frames, and CSS url(...) / @import references.  It
@@ -2257,13 +2893,11 @@ End Sub
 ' it is one of the email's own pictures (a plain file name next to the HTML),
 ' data: or #.
 Private Function RemoveRemoteContent(ByVal html As String) As String
+    Dim t As Variant
     html = RemoveElements(html, "script")
-    html = RemoveTags(html, "link", False)
-    html = RemoveTags(html, "base", False)
-    html = RemoveTags(html, "iframe", False)
-    html = RemoveTags(html, "frame", False)
-    html = RemoveTags(html, "object", False)
-    html = RemoveTags(html, "embed", False)
+    For Each t In Array("link", "base", "iframe", "frame", "object", "embed")
+        html = RemoveTags(html, CStr(t), False)
+    Next
     html = RemoveTags(html, "img", True)                       ' remote pictures go completely
     html = BlockRemoteAttributes(html)                         ' any other src=, background= ... pointing outside
     html = RemoveCssUrls(html)
@@ -2357,12 +2991,13 @@ End Function
 
 ' @import "..." and @import url(...) in style sheets are removed.
 Private Function RemoveCssImports(ByVal html As String) As String
-    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, lineEnd As Long
+    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, lineEnd As Long, low As String
 
+    low = LCase$(html)
     ReDim pieces(0 To 15)
     pos = 1
     Do
-        start = InStr(pos, html, "@import", vbTextCompare)
+        start = InStr(pos, low, "@import")
         If start = 0 Then Exit Do
         finish = InStr(start, html, ";")
         lineEnd = InStr(start, html, vbLf)
@@ -2376,14 +3011,19 @@ Private Function RemoveCssImports(ByVal html As String) As String
     RemoveCssImports = Join(pieces, "")
 End Function
 
-' Removes <tag ...> (only those with a remote src= when onlyRemote is True).
-Private Function RemoveTags(ByVal html As String, ByVal tagName As String, ByVal onlyRemote As Boolean) As String
-    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, keep As Boolean
+' Removes <tag ...> (only those with a remote src= when onlyRemote is True, or
+' only those with the text `having` in them).
+Private Function RemoveTags(ByVal html As String, ByVal tagName As String, ByVal onlyRemote As Boolean, _
+                            Optional ByVal having As String = "") As String
+    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, keep As Boolean, low As String
 
+    RemoveTags = html
+    low = LCase$(html)
+    If InStr(1, low, "<" & tagName) = 0 Then Exit Function
     ReDim pieces(0 To 63)
     pos = 1
     Do
-        start = InStr(pos, html, "<" & tagName, vbTextCompare)
+        start = InStr(pos, low, "<" & tagName)
         If start = 0 Then Exit Do
         finish = InStr(start, html, ">")
         If finish = 0 Then Exit Do
@@ -2391,6 +3031,8 @@ Private Function RemoveTags(ByVal html As String, ByVal tagName As String, ByVal
         If IsTagBoundary(Mid$(html, start + Len(tagName) + 1, 1)) Then
             If onlyRemote Then
                 keep = Not HasRemoteSource(Mid$(html, start, finish - start + 1))
+            ElseIf Len(having) > 0 Then
+                keep = (InStr(1, Mid$(low, start, finish - start + 1), having) = 0)
             Else
                 keep = False
             End If
@@ -2409,16 +3051,20 @@ End Function
 
 ' Removes <tag ...> ... </tag> including everything in between.
 Private Function RemoveElements(ByVal html As String, ByVal tagName As String) As String
-    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long
+    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, low As String
 
+    RemoveElements = html
+    low = LCase$(html)
+    If InStr(1, low, "<" & tagName) = 0 Then Exit Function
     ReDim pieces(0 To 15)
     pos = 1
     Do
-        start = InStr(pos, html, "<" & tagName, vbTextCompare)
+        start = InStr(pos, low, "<" & tagName)
         If start = 0 Then Exit Do
         If IsTagBoundary(Mid$(html, start + Len(tagName) + 1, 1)) Then
-            finish = InStr(start, html, "</" & tagName, vbTextCompare)
-            If finish > 0 Then finish = InStr(finish, html, ">")
+            finish = InStr(start, low, "</" & tagName)
+            If finish = 0 Then finish = start                 ' (never closed: only the tag goes, no text gets lost)
+            finish = InStr(finish, html, ">")
             If finish = 0 Then finish = Len(html)
             AddPiece pieces, count, Mid$(html, pos, start - pos)
         Else
@@ -2434,12 +3080,13 @@ End Function
 
 ' url(http://...) and url(//...) in style sheets become "none".
 Private Function RemoveCssUrls(ByVal html As String) As String
-    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, inner As String
+    Dim pieces() As String, count As Long, pos As Long, start As Long, finish As Long, inner As String, low As String
 
+    low = LCase$(html)
     ReDim pieces(0 To 15)
     pos = 1
     Do
-        start = InStr(pos, html, "url(", vbTextCompare)
+        start = InStr(pos, low, "url(")
         If start = 0 Then Exit Do
         finish = InStr(start, html, ")")
         If finish = 0 Then Exit Do
@@ -2554,25 +3201,45 @@ End Function
 '  .success flag.
 '==============================================================================
 
+' Returns RESULT_DONE once there is a validated PDF, otherwise why there is none.
 Private Function ConvertWithRetry(ByVal kind As Long, ByVal it As Object, info As MailInfo, ByVal src As String, _
-                                  ByVal dst As String, ByVal relFolder As String) As Boolean
-    Dim attempt As Long, result As Long, reason As String, what As String
+                                  ByVal dst As String, ByVal relFolder As String) As Long
+    Dim attempt As Long, result As Long, reason As String, what As String, startedAt As Date, secs As Long
 
-    If kind = CONV_EMAIL Then what = "email PDF" Else what = mFso.GetFileName(src)
+    ConvertWithRetry = RESULT_FAILED
+    If kind = CONV_EMAIL Then
+        what = "email PDF"
+    ElseIf kind = CONV_EMAIL_TEXT Then
+        what = "simple PDF of the email's text"
+    Else
+        what = mFso.GetFileName(src)
+    End If
     For attempt = 1 To MAX_ATTEMPTS
-        If attempt > 1 Then SetStep "Trying again (attempt " & attempt & " of " & MAX_ATTEMPTS & "): " & what
+        If attempt > 1 Then SetStepNow "Trying again (attempt " & attempt & " of " & MAX_ATTEMPTS & "): " & what
         DeleteFileQuietly dst
+        mAppGone = False
+        startedAt = Now
         result = ConvertOnce(kind, it, info, src, dst, relFolder)
+        secs = DateDiff("s", startedAt, Now)
+        If secs >= STUCK_SECONDS Then LogInfo "That took " & DurationText(secs) & ": " & what
+        If result = RESULT_GIVE_UP And mAppGone Then
+            If secs >= STUCK_SECONDS Then
+                result = RESULT_STUCK
+            ElseIf kind = CONV_EMAIL Or kind = CONV_EMAIL_TEXT Then
+                result = RESULT_FAILED                        ' (it only crashed: a fresh Word may well manage it)
+            End If
+        End If
         If result = RESULT_DONE Then
             reason = ValidatePdf(dst)
             If Len(reason) = 0 Then
                 MarkSuccess dst
-                ConvertWithRetry = True
+                ConvertWithRetry = RESULT_DONE
                 Exit Function
             End If
             LogWarn "Attempt " & attempt & " of " & MAX_ATTEMPTS & ": the PDF for " & what & " failed the check - " & reason
-        ElseIf result = RESULT_GIVE_UP Then
-            Exit Function                                     ' trying again cannot help
+        ElseIf result <> RESULT_FAILED Then
+            ConvertWithRetry = result                         ' trying again cannot help
+            Exit Function
         Else
             LogInfo "Attempt " & attempt & " of " & MAX_ATTEMPTS & ": " & what & " could not be converted."
         End If
@@ -2716,25 +3383,11 @@ Private Sub RotateLog(ByVal path As String)
     mFso.MoveFile path, aside
 End Sub
 
-' Called often (every item of a folder scan): keeps Outlook responsive and, at
-' most every two seconds, brings the progress window up to date.
-Private Sub ShowProgress(ByVal where As String)
-    If SecondsSince(mLastEvents) >= 0.1 Then                  ' Outlook stays responsive, without slowing the scan
-        DoEvents
-        mLastEvents = Timer
-    End If
-    mWhereText = where
-    If DateDiff("s", mLastProgress, Now) < 2 Then Exit Sub
-    mLastProgress = Now
-    SampleRate PhaseDoneCount()
-    WriteProgress
-End Sub
-
-' A new part of the run: "Archiving emails", "Making the .eml copies" ...
-' total is how much it has to do (0 = unknown); for the archive phase the
-' count of emails checked is used instead.
-Private Sub SetPhase(ByVal name As String, ByVal total As Long)
+' A new part of the run: "Step 2 of 5:  Archiving the new emails" ...  stepNo 0
+' is a part outside the steps, total how much it has to do (0 = unknown).
+Private Sub SetPhase(ByVal stepNo As Long, ByVal name As String, ByVal total As Long)
     mPhase = name
+    If stepNo > 0 Then mPhase = "Step " & stepNo & " of " & IIf(MAKE_EML_COPIES, 5, 3) & ":  " & name
     mPhaseStart = Now
     mPhaseDone = 0
     mPhaseTotal = total
@@ -2743,16 +3396,15 @@ Private Sub SetPhase(ByVal name As String, ByVal total As Long)
     WriteProgress
 End Sub
 
+' How much of it is done.  Called often: it keeps Outlook responsive and, at
+' most once a second, brings the window up to date.
 Private Sub PhaseDone(ByVal done As Long)
     mPhaseDone = done
     If SecondsSince(mLastEvents) >= 0.1 Then
         DoEvents
         mLastEvents = Timer
     End If
-    If SecondsSince(mLastWrite) >= 1 Then
-        SampleRate done
-        WriteProgress
-    End If
+    If SecondsSince(mLastWrite) >= 1 Then WriteProgress
 End Sub
 
 Private Sub SetWhere(ByVal where As String)
@@ -2778,47 +3430,53 @@ End Sub
 ' ago; then it shows with the next write.
 Private Sub SetStep(ByVal text As String)
     mStepText = text
+    mStepAt = Now
     If mProgressOpen And SecondsSince(mLastWrite) >= 0.4 Then WriteProgress
 End Sub
 
-Private Function PhaseDoneCount() As Long
-    If mPhase = PHASE_ARCHIVE Then PhaseDoneCount = mSeen Else PhaseDoneCount = mPhaseDone
-End Function
+' The same, but always shown at once: while Word, Excel or PowerPoint works on
+' a file nothing here can change the window, so it has to show the right step
+' (and since when) before that starts.
+Private Sub SetStepNow(ByVal text As String)
+    mStepText = text
+    mStepAt = Now
+    If mProgressOpen Or Not mTestHooks Is Nothing Then WriteProgress
+End Sub
 
-Private Function PhaseTotalCount() As Long
-    If mPhase = PHASE_ARCHIVE Then PhaseTotalCount = mTotal Else PhaseTotalCount = mPhaseTotal
-End Function
-
-' Remembers how far the run was at this moment, for the pace of the last two minutes.
+' Remembers how far the run was at this moment, every five seconds or so, for
+' the pace of the last minutes.
 Private Sub SampleRate(ByVal done As Long)
+    If mRateAt > 0 Then
+        If DateDiff("s", mRateT((mRateAt - 1) Mod 64), Now) < 5 Then Exit Sub
+    End If
     mRateT(mRateAt Mod 64) = Now
     mRateN(mRateAt Mod 64) = done
     mRateAt = mRateAt + 1
 End Sub
 
-' Items per second over the last two minutes or so; 0 if there is not enough
-' to go on yet.  (The pace changes a lot - thousands of already-archived
-' emails a second, then one new email a second - so the recent pace gives a
-' better estimate than the whole run's average.)
+' Items per second over the last five to ten minutes; 0 if there is not enough
+' to go on yet.  (The pace changes - a folder with big attachments takes
+' longer - so the recent pace gives a better estimate than the whole run's.)
 Private Function RecentRate(ByVal done As Long) As Double
     Dim i As Long, n As Long, age As Long, bestAge As Long, bestDone As Long
     n = mRateAt
     If n > 64 Then n = 64
     For i = 0 To n - 1
         age = DateDiff("s", mRateT(i), Now)
-        If age <= 150 And age > bestAge Then
+        If age <= 600 And age > bestAge Then
             bestAge = age
             bestDone = mRateN(i)
         End If
     Next
-    If bestAge >= 30 And done > bestDone Then RecentRate = (done - bestDone) / bestAge
+    If bestAge >= 60 And done >= bestDone + 5 Then RecentRate = (done - bestDone) / bestAge
 End Function
 
-' Seconds still to go, or -1 while that cannot be told.
+' Seconds still to go, or -1 while that cannot be told: a first estimate comes
+' after three emails, and gets better from there.
 Private Function EtaSeconds(ByVal done As Long, ByVal total As Long, ByVal secs As Double, ByVal rate As Double) As Double
     EtaSeconds = -1
     If total <= 0 Or done >= total Then Exit Function
-    If rate <= 0 And secs >= 30 And done >= 20 Then rate = done / secs   ' the whole run's average
+    If rate <= 0 And secs >= 5 And done >= 3 Then rate = done / secs   ' the average so far
     If rate > 0 Then EtaSeconds = (total - done) / rate
 End Function
 
@@ -2832,7 +3490,7 @@ Private Function PercentOf(ByVal done As Long, ByVal total As Long) As Long
     End If
 End Function
 
-' The line under the bar: "42%  -  about 1 h 12 min left  -  finish about 15:42  -  52 min so far"
+' The line under the bar: "42%  -  about 1 h 12 min left for this step (until about 15:42)  -  52 min so far"
 Private Function EtaLine(ByVal done As Long, ByVal total As Long, ByVal secs As Double, ByVal rate As Double) As String
     Dim eta As Double, pct As Long, finish As Date
     pct = PercentOf(done, total)
@@ -2840,14 +3498,14 @@ Private Function EtaLine(ByVal done As Long, ByVal total As Long, ByVal secs As 
     eta = EtaSeconds(done, total, secs, rate)
     If eta >= 0 Then
         finish = DateAdd("s", CLng(eta), Now)
-        EtaLine = JoinText(EtaLine, "about " & DurationText(eta) & " left", "  -  ")
+        EtaLine = JoinText(EtaLine, "about " & DurationText(eta) & " left for this step", "  -  ")
         If eta < 20 * 3600 Then
-            EtaLine = EtaLine & "  -  finish about " & FormatStamp(finish, "hh:nn")
+            EtaLine = EtaLine & " (until about " & FormatStamp(finish, "hh:nn") & ")"
         Else
-            EtaLine = EtaLine & "  -  finish about " & FormatStamp(finish, "yyyy-mm-dd hh:nn")
+            EtaLine = EtaLine & " (until about " & FormatStamp(finish, "yyyy-mm-dd hh:nn") & ")"
         End If
     ElseIf total > 0 And done < total Then
-        EtaLine = JoinText(EtaLine, "working out how long it will take...", "  -  ")
+        EtaLine = JoinText(EtaLine, "the time left shows after the first few", "  -  ")
     End If
     If secs >= 60 Then EtaLine = JoinText(EtaLine, DurationText(secs) & " so far", "  -  ")
 End Function
@@ -2855,26 +3513,30 @@ End Function
 ' Brings the window up to date: what the run is doing, the bar, the
 ' percentage and the time left, and the email in hand.
 Private Sub WriteProgress()
-    Dim done As Long, total As Long, secs As Double, phaseText As String, nowText As String
+    Dim done As Long, total As Long, secs As Double, phaseText As String, nowText As String, lineText As String
 
-    done = PhaseDoneCount()
-    total = PhaseTotalCount()
+    done = mPhaseDone
+    total = mPhaseTotal
+    SampleRate done
     If mPhaseStart > 0 Then secs = DateDiff("s", mPhaseStart, Now)
     phaseText = mPhase
     If Len(phaseText) = 0 Then phaseText = "Starting"
-    If total > 0 Then phaseText = phaseText & "  -  " & Format$(done, "#,##0") & " of " & Format$(total, "#,##0")
+    If total > 0 Then phaseText = phaseText & "  -  " & Format$(done, "#,##0") & " of " & Format$(total, "#,##0") & " done"
     nowText = mStepText
+    If Len(nowText) > 0 Then nowText = nowText & "  (since " & FormatStamp(mStepAt, "hh:nn:ss") & ")"
     If Len(mEmailText) > 0 Then nowText = JoinText(nowText, mEmailText, vbVerticalTab)
     If Len(mWhereText) > 0 Then nowText = JoinText(nowText, "in " & Replace(mWhereText, "\", " \ "), vbVerticalTab)
     If Len(nowText) = 0 Then nowText = " "
+    lineText = EtaLine(done, total, secs, RecentRate(done))
     mLastWrite = Timer
+    If Not mTestHooks Is Nothing Then mTestHooks.Shown phaseText, PercentOf(done, total), lineText, nowText   ' (the automated tests)
     If Not mProgressOpen Then Exit Sub
 
     On Error GoTo Closed
     If mProgressDoc.ProtectionType <> WD_NO_PROTECTION Then mProgressDoc.Unprotect
     SetSlot "Phase", phaseText
     SetBar PercentOf(done, total)
-    SetSlot "Line", EtaLine(done, total, secs, RecentRate(done))
+    SetSlot "Line", lineText
     SetSlot "Now", nowText
     mProgressDoc.UndoClear                                    ' (a run of days would fill Word's undo list)
     mProgressDoc.Protect WD_ALLOW_ONLY_READING                ' nothing to type in, so closing never asks to save
@@ -2953,8 +3615,13 @@ Private Sub WriteIndexRow(info As MailInfo, ByVal relFolder As String, txn As Em
     cols(COL_ATT_FILES) = IndexText(DictText(results, "Attachments"), 32000)
     cols(COL_ATT_PDFS) = IndexText(DictText(results, "AttachmentPdfs"), 32000)
     problems = Replace(txn.Problems, vbLf, " | ")
-    If mRedoRows.Exists(info.EntryID) And Len(DictText(results, "Pdf")) = 0 Then
-        problems = JoinText(REDO_MARK & " - still no PDF, so it is not tried again", problems, " | ")
+    If mRedoRows.Exists(info.EntryID) Then
+        problems = Replace(problems, " It is " & TRY_AGAIN_MARK & ".", "")
+        If Len(DictText(results, "Pdf")) = 0 Then
+            problems = JoinText(REDO_MARK & " - still no PDF, so it is not tried again", problems, " | ")
+        ElseIf txn.TextOnly Then
+            problems = JoinText(REDO_MARK & " - still only the text, so it is not tried again", problems, " | ")
+        End If
     End If
     cols(COL_PROBLEMS) = IndexText(problems, MAX_INDEX_TEXT)
     cols(COL_EXPORTED) = IsoDateTime(Now)
@@ -3046,8 +3713,10 @@ Private Function OpenIndex() As Boolean
             If Len(eid) > 0 Then
                 If mExported.Exists(eid) Then DictPut mRedoneIds, eid, True   ' two rows: tidied at the end of the run
                 DictPut mExported, eid, True
-                ' an email archived without a PDF gets one more go in a later run (see BeginRun)
-                If CStr(cols(COL_STATUS)) = "OriginalOnly" And Len(cols(COL_PDF)) = 0 And _
+                ' an email archived without a PDF - or with only a simple one because Word
+                ' failed - gets one more go in a later run (see BeginRun)
+                If ((CStr(cols(COL_STATUS)) = "OriginalOnly" And Len(cols(COL_PDF)) = 0) Or _
+                    InStr(1, CStr(cols(COL_PROBLEMS)), TRY_AGAIN_MARK, vbTextCompare) > 0) And _
                    InStr(1, CStr(cols(COL_PROBLEMS)), REDO_MARK, vbTextCompare) = 0 Then
                     DictPut mRedoRows, eid, rowText
                 ElseIf mRedoRows.Exists(eid) Then
@@ -3252,6 +3921,8 @@ Private Sub WriteBackupReadme()
     ts.WriteLine "      2019-03-14_091205 - Sender - Subject.pdf             the email as a searchable PDF"
     ts.WriteLine "      2019-03-14_091205 - Sender - Subject [attachments]\  the attachments as they were sent,"
     ts.WriteLine "                                                           with searchable PDF copies"
+    ts.WriteLine "    * If a PDF says that it shows only the text of the email, Word could not lay out that email:"
+    ts.WriteLine "      its .msg file next to it has it exactly as it was."
     ts.WriteLine "    * Windows Search finds words in the PDFs and Office files (if this folder is not in your user"
     ts.WriteLine "      folder, add it under Indexing Options). Adobe Acrobat searches and indexes the PDFs: Edit >"
     ts.WriteLine "      Advanced Search > All PDF Documents in > choose this folder."
@@ -3269,7 +3940,7 @@ End Sub
 '  BLOCK 7 - MASTER ORCHESTRATION ENGINE
 '
 '  The macros, and the flow that connects the blocks:
-'     1 open the logs and the index      2 walk the Outlook folders (recursively)
+'     1 open the logs and the index      2 walk the Outlook folders and list what is new
 '     3 filter emails by age             4 begin a staging transaction (Block 2)
 '     5 save the .msg, make the PDF (4)  6 save and convert the attachments (4)
 '     7 validate and flag (5)            8 commit to Email Files (3)
@@ -3306,7 +3977,7 @@ Private Function SetupCheck(ByVal rootIn As String, ByVal beforeExport As Boolea
     If Not BeginRun(root, False) Then Exit Function
     If beforeExport Then
         OpenProgressWindow APP_NAME & " - first run: checking this PC"
-        SetPhase "Checking that everything works on this PC (first run, about half a minute)", 0
+        SetPhase 0, "Checking that everything works on this PC (first run, about half a minute)", 0
     End If
     On Error Resume Next
     testDir = mSystemDir & "\Setup check"
@@ -3622,9 +4293,9 @@ Private Sub RunExportEmails()
 
     mTotal = CountItems(startFolder, recurse, True)
     If again = 0 Then
-        prompt = "Ready to copy " & Format$(mTotal, "#,##0") & " items from """ & startFolder.Name & """"
+        prompt = "Ready to copy the emails in """ & startFolder.Name & """"
         If recurse Then prompt = prompt & " and the folders inside it"
-        prompt = prompt & "." & vbCrLf & vbCrLf & "Backup folder:  " & root & vbCrLf
+        prompt = prompt & " (" & Format$(mTotal, "#,##0") & " items)." & vbCrLf & vbCrLf & "Backup folder:  " & root & vbCrLf
         If ONLY_OLDER_THAN_DAYS > 0 Or ONLY_NEWER_THAN_DAYS > 0 Then prompt = prompt & "Emails:  " & AgeLimitText() & vbCrLf
         prompt = prompt & vbCrLf & _
                  "Emails that are already in the backup are skipped, so you can stop at any time " & _
@@ -3634,6 +4305,7 @@ Private Sub RunExportEmails()
                  "and every problem to " & LOG_DIR_NAME & "\" & PROBLEMS_FILE & "." & vbCrLf & vbCrLf & "Start now?"
         If Ask(prompt, vbOKCancel + vbQuestion, APP_NAME) <> vbOK Then Exit Sub
     End If
+    If Not OfflineIsFine() Then Exit Sub
     SaveLastRun root, startFolder, recurse
 
     If Not BeginRun(root, True) Then Exit Sub
@@ -3641,7 +4313,7 @@ Private Sub RunExportEmails()
     LogInfo "Outlook folder: " & CStr(GetProp(startFolder, "FolderPath", startFolder.Name)) & _
             IIf(recurse, " (with the folders inside it)", "") & " - " & Format$(mTotal, "#,##0") & " items" & _
             IIf(ONLY_OLDER_THAN_DAYS > 0 Or ONLY_NEWER_THAN_DAYS > 0, ", emails " & AgeLimitText(), "")
-    ProcessFolder startFolder, recurse, True
+    ArchiveNewEmails startFolder, recurse
     FinishRun
     Exit Sub
 
@@ -3652,6 +4324,16 @@ End Sub
 ' When it has run before: one question - update as last time?  Fills in the
 ' backup folder and the Outlook folder from the last run.
 ' 1 = yes, 0 = choose afresh, -1 = cancel.
+Private Function OfflineIsFine() As Boolean
+    OfflineIsFine = True
+    If Not CHECK_FOR_NEW_MAIL_FIRST Then Exit Function
+    If Not OutlookIsOffline() Then Exit Function
+    OfflineIsFine = (Ask("Outlook is offline right now, so it cannot fetch new mail first. (The bar at the bottom of " & _
+                         "Outlook's window says ""Working Offline"" or ""Disconnected""; Send / Receive > Work " & _
+                         "Offline switches that.)" & vbCrLf & vbCrLf & _
+                         "Back up the emails that are on this PC anyway?", vbOKCancel + vbExclamation, APP_NAME) = vbOK)
+End Function
+
 Private Function OfferLastRun(root As String, startFolder As Object, recurse As Boolean) As Long
     Dim eid As String, sid As String, path As String, ans As VbMsgBoxResult
 
@@ -3715,7 +4397,7 @@ Private Function RemoveIndexedFiles(ByVal cols As Variant, ByVal keep As String)
     Next
 End Function
 
-' An email made again (it had no PDF before): its earlier files go now, and
+' An email made again (it had no full PDF before): its earlier files go now, and
 ' its earlier index row at the end of the run.  A file of the new copy is
 ' never touched, even if it has the same name as an earlier one.
 Private Sub FinishRedo(ByVal eid As String, ByVal results As Object)
@@ -3727,7 +4409,7 @@ Private Sub FinishRedo(ByVal eid As String, ByVal results As Object)
     mRedoRows.Remove eid
     DictPut mRedoneIds, eid, True
     mRedone = mRedone + 1
-    LogInfo "Made again: its earlier copy without a PDF (" & n & " file(s)) was replaced."
+    LogInfo "Made again: its earlier copy without a full PDF (" & n & " file(s)) was replaced."
 End Sub
 
 ' Writes the index afresh with just the newest row of each of the given
@@ -3871,6 +4553,9 @@ Private Sub InitState()
     mWasStopped = False
     mFatal = ""
     mNoWord = False
+    mAppGone = False
+    mStuckInRow = 0
+    mSimplePdfs = False
     Set mFolderShortened = NewDictionary(vbTextCompare)
     Set mRedoRows = NewDictionary(vbBinaryCompare)
     Set mRedoneIds = NewDictionary(vbBinaryCompare)
@@ -3886,6 +4571,10 @@ Private Sub InitState()
     mEmailText = ""
     mStepText = ""
     mTotal = 0: mSeen = 0: mCopied = 0: mSuccess = 0: mPartial = 0: mOriginalOnly = 0
+    mJobCount = 0: mNewCount = 0: mListing = False: mListed = False: mOtherIds = False
+    mNotDownloaded = 0: mGone = 0: mOldest = 0
+    mLeftOut = ""
+    mSyncNote = ""
     mFailedTxn = 0: mSkippedTxn = 0: mAlready = 0: mOutOfRange = 0: mErrors = 0
     mAttSaved = 0: mConverted = 0: mWarnings = 0: mProblems = 0: mEmlMade = 0: mEmlFailed = 0
 End Sub
@@ -3899,7 +4588,6 @@ Private Function BeginRun(ByVal root As String, ByVal forExport As Boolean) As B
     mLogDir = root & "\" & LOG_DIR_NAME
     mIndexPath = mSystemDir & "\" & INDEX_FILE
     mStartTime = Now
-    mLastProgress = Now
     mRunStamp = CleanFileName(FormatStamp(mStartTime, TIMESTAMP_FORMAT), 40)
 
     On Error GoTo Failed
@@ -3941,7 +4629,7 @@ Private Function BeginRun(ByVal root As String, ByVal forExport As Boolean) As B
         End If
     End If
 
-    ' Emails archived without a PDF are made again now - unless you deleted their
+    ' Emails archived without a full PDF are made again now - unless you deleted their
     ' files from Email Files.  (Without Word they stay as they are, for another time.)
     If forExport And Not mNoWord And mRedoRows.Count > 0 Then
         For Each k In mRedoRows.Keys
@@ -3952,15 +4640,12 @@ Private Function BeginRun(ByVal root As String, ByVal forExport As Boolean) As B
             End If
         Next
         If mRedoRows.Count > 0 Then
-            LogInfo mRedoRows.Count & " email(s) archived without a PDF in an earlier run are made again in this " & _
+            LogInfo mRedoRows.Count & " email(s) archived without a full PDF in an earlier run are made again in this " & _
                     "run (those in the folders chosen)."
         End If
     End If
 
-    If forExport Then
-        OpenProgressWindow APP_NAME & " - archiving to " & root
-        SetPhase PHASE_ARCHIVE, mTotal
-    End If
+    If forExport Then OpenProgressWindow APP_NAME & " - archiving to " & root
     BeginRun = True
     Exit Function
 
@@ -4004,9 +4689,14 @@ Private Sub FinishRun()
             ": archived " & mCopied & " (Success " & mSuccess & ", Partial " & mPartial & ", OriginalOnly " & _
             mOriginalOnly & "), .eml copies made " & mEmlMade & ", already in the backup " & mAlready & _
             ", made again " & mRedone & _
-            ", not archived " & mFailedTxn & ", skipped " & mSkippedTxn & ", other problems " & mErrors & _
+            ", not archived " & mFailedTxn & ", skipped " & mSkippedTxn & ", not downloaded yet " & mNotDownloaded & _
+            ", other problems " & mErrors & _
             ", outside the age limits " & mOutOfRange & "; " & mProblems & " error(s) and " & mWarnings & _
             " warning(s) in this run; time " & DurationText(DateDiff("s", mStartTime, Now)) & "."
+    If mNotDownloaded > 0 Then
+        LogWarn mNotDownloaded & " email(s) are not archived yet, as Outlook has fetched only their headers so far. Let it " & _
+                "finish (Send / Receive > Download Preferences > Download Full Items), then run this again."
+    End If
     msg = RunSummary()
     If Len(msg) > 880 Then                                    ' (a message box shows about 1,000 characters)
         msg = Left$(msg, 880) & "..." & vbCrLf & "(The rest is in " & LOG_DIR_NAME & "\" & EVENTS_FILE & ".)"
@@ -4018,9 +4708,8 @@ Private Sub FinishRun()
     End If
 End Sub
 
-' What the run did, for the message at the end.
 Private Function RunSummary() As String
-    Dim s As String
+    Dim s As String, why As String
     If Len(mFatal) > 0 Then
         s = "STOPPED: " & mFatal
     ElseIf mWasStopped Then
@@ -4028,8 +4717,19 @@ Private Function RunSummary() As String
     Else
         s = "Finished."
     End If
-    s = s & vbCrLf & vbCrLf & _
-        "New emails archived: " & Format$(mCopied, "#,##0") & vbCrLf & _
+    s = s & vbCrLf & vbCrLf
+    If mListed Then
+        why = WhatIsMissing()
+        s = s & "Emails in the folders you chose: " & Format$(EmailsFound(), "#,##0") & vbCrLf & _
+            "In the backup: " & Format$(mAlready + mCopied, "#,##0") & IIf(Len(why) = 0 And mOutOfRange = 0, " - all of them", "") & _
+            vbCrLf
+        If mOutOfRange > 0 Then s = s & "Outside the age limits: " & Format$(mOutOfRange, "#,##0") & vbCrLf
+        If Len(why) > 0 Then s = s & "NOT in the backup yet: " & why & vbCrLf
+        If Len(mLeftOut) > 0 Then s = s & "Folders left out: " & Shortened(mLeftOut, 80) & vbCrLf
+        If Len(mSyncNote) > 0 Then s = s & mSyncNote & vbCrLf
+        s = s & vbCrLf
+    End If
+    s = s & "New in this run: " & Format$(mCopied, "#,##0") & vbCrLf & _
         "    Success: " & Format$(mSuccess, "#,##0") & "    Partial: " & Format$(mPartial, "#,##0") & _
         "    OriginalOnly: " & Format$(mOriginalOnly, "#,##0") & vbCrLf & _
         "Attachments saved: " & Format$(mAttSaved, "#,##0") & "  (PDF copies made: " & Format$(mConverted, "#,##0") & ")" & _
@@ -4039,21 +4739,50 @@ Private Function RunSummary() As String
         If mEmlFailed > 0 Then s = s & "  (" & Format$(mEmlFailed, "#,##0") & " could not be made)"
         s = s & vbCrLf
     End If
-    s = s & "Already in the backup: " & Format$(mAlready, "#,##0") & vbCrLf
-    If mRedone > 0 Then s = s & "Made again (they had no PDF before): " & Format$(mRedone, "#,##0") & vbCrLf
-    If mOutOfRange > 0 Then s = s & "Outside the age limits: " & Format$(mOutOfRange, "#,##0") & vbCrLf
-    If mFailedTxn > 0 Then s = s & "NOT archived, tried again next run: " & Format$(mFailedTxn, "#,##0") & vbCrLf
-    If mSkippedTxn > 0 Then
-        s = s & "Skipped after " & MAX_TRANSACTION_RUNS & " failed runs: " & Format$(mSkippedTxn, "#,##0") & vbCrLf
-    End If
-    If mErrors > 0 Then s = s & "Other problems: " & Format$(mErrors, "#,##0") & vbCrLf
-    s = s & vbCrLf & "Portfolios: " & mPortfolioNote & vbCrLf
+    If mRedone > 0 Then s = s & "Made again (they had no full PDF before): " & Format$(mRedone, "#,##0") & vbCrLf
+    s = s & "Portfolios: " & mPortfolioNote & vbCrLf
     If mProblems + mWarnings > 0 Then
-        s = s & "Problems in this run: " & mProblems & " error(s), " & mWarnings & " warning(s) - each one, with " & _
-            "its email, is in " & LOG_DIR_NAME & "\" & PROBLEMS_FILE & vbCrLf
+        s = s & "Problems in this run: " & mProblems & " error(s), " & mWarnings & " warning(s) - see " & _
+            LOG_DIR_NAME & "\" & PROBLEMS_FILE & vbCrLf
     End If
     s = s & "Time: " & DurationText(DateDiff("s", mStartTime, Now)) & vbCrLf & vbCrLf & "Backup folder: " & mRoot
     RunSummary = s
+End Function
+
+' How many emails the folders chosen have, as step 1 found them.
+Private Function EmailsFound() As Long
+    Dim j As Long
+    For j = 1 To mJobCount
+        EmailsFound = EmailsFound + mJobs(j).Items
+    Next
+End Function
+
+' The emails that are neither in the backup nor outside the age limits, and why:
+' "3 (2 failed, 1 not downloaded by Outlook yet)", or "" if there are none.
+Private Function WhatIsMissing() As String
+    Dim n As Long, why As String, rest As Long
+    n = EmailsFound() - mAlready - mCopied - mOutOfRange
+    If n <= 0 Then Exit Function
+    rest = n
+    CountReason why, rest, mFailedTxn, "failed - tried again next run"
+    CountReason why, rest, mSkippedTxn, "skipped, as they failed or got stuck in " & MAX_STUCK_OUTLOOK & " or more runs"
+    CountReason why, rest, mNotDownloaded, "not downloaded by Outlook yet"
+    CountReason why, rest, mGone, "moved or deleted in Outlook during the run"
+    If mWasStopped Or Len(mFatal) > 0 Then CountReason why, rest, mTotal - mSeen, "not reached"
+    CountReason why, rest, rest, "could not be opened"
+    WhatIsMissing = Format$(n, "#,##0") & " (" & why & ")"
+End Function
+
+Private Sub CountReason(why As String, rest As Long, ByVal n As Long, ByVal text As String)
+    If n > rest Then n = rest
+    If n <= 0 Then Exit Sub
+    rest = rest - n
+    why = JoinText(why, Format$(n, "#,##0") & " " & text, ", ")
+End Sub
+
+Private Function Shortened(ByVal s As String, ByVal maxChars As Long) As String
+    If Len(s) > maxChars Then s = Left$(s, maxChars - 3) & "..."
+    Shortened = s
 End Function
 
 ' True once the backup has an archived email (then the first-run check of
@@ -4184,8 +4913,175 @@ Private Function CountItems(ByVal fld As Object, ByVal recurse As Boolean, ByVal
     CountItems = n
 End Function
 
-Private Sub ProcessFolder(ByVal fld As Object, ByVal recurse As Boolean, ByVal isStart As Boolean)
-    Dim child As Object, relFolder As String, inSubfolders As Boolean, errText As String
+' Steps 1 and 2 of a run (steps 3 to 5 are the portfolios and .eml copies).
+Private Sub ArchiveNewEmails(ByVal startFolder As Object, ByVal recurse As Boolean)
+    ListNewEmails startFolder, recurse
+    ArchiveListedEmails
+End Sub
+
+' Step 1: what is new?  Goes through the folders once without opening any
+' email, so that step 2 knows - and the window shows - how much there is to do.
+Private Sub ListNewEmails(ByVal startFolder As Object, ByVal recurse As Boolean)
+    Dim j As Long, oneByOne As Long
+
+    If CHECK_FOR_NEW_MAIL_FIRST Then BringOutlookUpToDate startFolder, recurse
+    If mCancel Then Exit Sub
+    SetPhase 1, "Looking for new emails", mTotal
+    mListing = True
+    ListFolder startFolder, recurse, True
+    mListing = False
+    If mCancel Then Exit Sub
+    mListed = True
+    NoteOfflineLimit startFolder
+    For j = 1 To mJobCount
+        If mJobs(j).ItemByItem Then oneByOne = oneByOne + mJobs(j).Items
+    Next
+    mTotal = mNewCount + oneByOne
+    LogInfo "New emails to archive: " & Format$(mNewCount, "#,##0") & _
+            IIf(oneByOne > 0, ", and " & Format$(oneByOne, "#,##0") & " items to look at one by one", "") & _
+            ". In the backup already: " & Format$(mAlready, "#,##0") & _
+            IIf(mOutOfRange > 0, ". Outside the age limits: " & Format$(mOutOfRange, "#,##0"), "") & "."
+End Sub
+
+' The backup can only have what Outlook has.  So a run starts with Outlook's
+' own Send/Receive (F9), and waits until no folder changes any more - then the
+' mail server has nothing newer.  Send/Receive would also send what waits in
+' the Outbox, and this macro never sends anything: then it is not started, and
+' the macro only waits for the mail Outlook fetches by itself.
+Private Sub BringOutlookUpToDate(ByVal startFolder As Object, ByVal recurse As Boolean)
+    Dim before As Long, last As Long, n As Long, startedAt As Date, changedAt As Date, guard As String
+
+    SetPhase 1, "Bringing Outlook up to date", 0
+    before = mTotal
+    last = mTotal
+    If OutlookIsOffline() Then
+        LogWarn "Outlook is offline, so it could not fetch new mail: only the emails on this PC are backed up."
+        mSyncNote = "Outlook was offline: new mail on the server is not in the backup yet."
+        Exit Sub
+    End If
+    On Error GoTo Failed
+    guard = mSystemDir & "\" & SYNC_FILE
+    If mFso.FileExists(guard) Then
+        LogInfo "Outlook is not asked for new mail (Send/Receive), as an earlier run got stuck on that. Press F9 in " & _
+                "Outlook before a run instead. (To have it done here again, delete " & SYSTEM_DIR & "\" & SYNC_FILE & ".)"
+    ElseIf OutboxHasMail() Then
+        LogInfo "Mail is waiting in the Outbox, so Outlook is not asked to send and receive (this macro never sends " & _
+                "anything); it only waits for the mail Outlook fetches by itself."
+    Else
+        SetStepNow "Asking Outlook for new mail (Send/Receive)"
+        WriteUnicodeText guard, "Outlook was asked for new mail at " & IsoDateTime(Now) & ". If this file is still " & _
+                                "there after the run, Outlook got stuck on that."
+        OutlookSession().SendAndReceive False                 ' READ-ONLY for the mailbox: fetches new mail (nothing waits to be sent)
+        DeleteFileQuietly guard
+    End If
+
+Waiting:
+    On Error GoTo WaitFailed
+    startedAt = Now
+    changedAt = Now
+    Do
+        SetStep "Waiting until all new mail is there" & _
+                IIf(last > before, ": " & Format$(last - before, "#,##0") & " so far", "")
+        Pause SYNC_POLL_SECONDS
+        If StopRequested() Then Exit Sub
+        n = CountItems(startFolder, recurse, True)
+        If n <> last Then
+            last = n
+            changedAt = Now
+        End If
+        If DateDiff("s", changedAt, Now) >= SYNC_QUIET_SECONDS Then
+            LogInfo "Outlook is up to date" & IIf(last > before, " (" & Format$(last - before, "#,##0") & _
+                    " more items than at the start)", "") & "."
+            Exit Do
+        End If
+        If DateDiff("s", startedAt, Now) >= MAX_SYNC_SECONDS Then
+            LogWarn "Outlook is still fetching mail after " & DurationText(MAX_SYNC_SECONDS) & ". The backup goes on " & _
+                    "with what is there now; run the macro again later for the rest."
+            mSyncNote = "Outlook was still fetching mail: run this again later for the rest."
+            Exit Do
+        End If
+    Loop
+    mTotal = last
+    Exit Sub
+
+Failed:
+    LogWarn "Outlook could not be asked for new mail (" & Err.Description & "). Press F9 in Outlook before a run instead."
+    DeleteFileQuietly guard
+    Resume Waiting
+WaitFailed:
+    LogWarn "The folders could not be counted while Outlook fetched new mail: " & Err.Description
+End Sub
+
+Private Function OutlookIsOffline() As Boolean
+    On Error Resume Next
+    OutlookIsOffline = CBool(GetProp(OutlookSession(), "Offline", False))                  ' READ-ONLY
+    Select Case CLng(GetProp(OutlookSession(), "ExchangeConnectionMode", 0))               ' READ-ONLY
+    Case 100, 200, 300, 400                                   ' offline or disconnected (from Exchange / Microsoft 365)
+        OutlookIsOffline = True
+    End Select
+End Function
+
+' Is anything waiting to be sent, in any account?  (If that cannot be told, yes.)
+Private Function OutboxHasMail() As Boolean
+    Dim st As Object, ob As Object
+    On Error GoTo Unknown
+    If OutlookSession().GetDefaultFolder(OL_FOLDER_OUTBOX).Items.Count > 0 Then            ' READ-ONLY
+        OutboxHasMail = True
+        Exit Function
+    End If
+    For Each st In OutlookSession().Stores                    ' READ-ONLY
+        Set ob = OutboxOf(st)
+        If Not ob Is Nothing Then
+            If ob.Items.Count > 0 Then                        ' READ-ONLY
+                OutboxHasMail = True
+                Exit Function
+            End If
+        End If
+    Next
+    Exit Function
+Unknown:
+    OutboxHasMail = True
+End Function
+
+Private Function OutboxOf(ByVal st As Object) As Object
+    On Error Resume Next                                      ' (a data file may have none)
+    Set OutboxOf = st.GetDefaultFolder(OL_FOLDER_OUTBOX)      ' READ-ONLY
+End Function
+
+' Outlook can keep only the mail of the last year (say) on the PC, and then no
+' macro sees the rest.  Nothing tells that for certain; but then the oldest
+' email is just as old as that setting allows.
+Private Sub NoteOfflineLimit(ByVal fld As Object)
+    Dim k As Variant, n As Long, span As String, limitDate As Date
+
+    On Error GoTo Done
+    If mOldest = 0 Then Exit Sub
+    LogInfo "The oldest email in these folders is from " & Left$(IsoDateTime(mOldest), 10) & "."
+    If Not CBool(GetProp(fld.Store, "IsCachedExchange", False)) Then Exit Sub   ' READ-ONLY
+    For Each k In Array(-3, -7, -14, 1, 3, 6, 12, 24, 36, 60)                 ' (days, then months: Outlook's choices)
+        n = CLng(k)
+        If n < 0 Then
+            limitDate = Now + n
+            span = -n & " days"
+        Else
+            limitDate = DateAdd("m", -n, Now)
+            span = n & IIf(n = 1, " month", " months")
+        End If
+        If mOldest >= limitDate - 2 And mOldest <= limitDate + IIf(n < 0, 1, 4) Then
+            mSyncNote = JoinText(mSyncNote, "Any mail older than " & span & "? Outlook may not keep it on this PC: see " & _
+                                 "README.md, ""Emails are missing"".", vbCrLf)
+            LogWarn "The oldest email is about " & span & " old, which is one of Outlook's limits for the mail it keeps " & _
+                    "on this PC. If you have older mail, choose File > Account Settings > Account Settings > (your " & _
+                    "account) > Change > ""Download email for the past: All"", let Outlook download it, and run this again."
+            Exit Sub
+        End If
+    Next
+Done:
+End Sub
+
+' One folder, and the folders inside it.
+Private Sub ListFolder(ByVal fld As Object, ByVal recurse As Boolean, ByVal isStart As Boolean)
+    Dim child As Object, inSubfolders As Boolean, errText As String, j As Long
 
     If mCancel Then Exit Sub
     On Error GoTo FolderFailed
@@ -4195,25 +5091,28 @@ Private Sub ProcessFolder(ByVal fld As Object, ByVal recurse As Boolean, ByVal i
     End If
     If Not isStart Then
         If IsSkippedFolder(fld) Then
-            LogInfo "Skipped folder: " & CStr(GetProp(fld, "FolderPath", ""))
+            NoteLeftOut fld
             Exit Sub
         End If
     End If
 
     If IsMailFolder(fld) Then
-        If IsSearchFolder(fld) Then
-            relFolder = ""                                    ' each email goes under its own folder
+        j = NewJob()
+        If IsSearchFolder(fld) Then                           ' each email goes under its own folder
+            mJobs(j).RelFolder = ""
+            mJobs(j).Label = FolderRelPath(fld) & " (search folder)"
         Else
-            relFolder = FolderRelPath(fld)
+            mJobs(j).RelFolder = FolderRelPath(fld)
+            mJobs(j).Label = mJobs(j).RelFolder
         End If
-        If Not ProcessFolderItemsFast(fld, relFolder) Then ProcessFolderItems fld, relFolder
+        ListFolderItems fld, j
     End If
 
 Subfolders:
     inSubfolders = True
     If recurse And Not mCancel Then
         For Each child In fld.Folders                         ' READ-ONLY - custom subfolders keep their names
-            ProcessFolder child, True, False
+            ListFolder child, True, False
             If mCancel Then Exit For
         Next
     End If
@@ -4224,21 +5123,53 @@ FolderFailed:
     mErrors = mErrors + 1
     LogError "Problem in folder " & CStr(GetProp(fld, "FolderPath", "")) & ": " & errText
     If inSubfolders Then Exit Sub
-    LogWarn "The rest of this folder was skipped (the next run tries again); its subfolders are still copied."
+    LogWarn "This folder was skipped (the next run tries again); its subfolders are still copied."
     Resume Subfolders
 End Sub
 
-' The quick way through a folder: Outlook's Table object lists every item's ID,
+' A folder the settings leave out.  If emails are in it, the summary says so.
+Private Sub NoteLeftOut(ByVal fld As Object)
+    Dim n As Long, junk As Object, nm As String
+
+    n = CountItems(fld, True, True)
+    nm = CStr(GetProp(fld, "Name", ""))
+    LogInfo "Left out: " & CStr(GetProp(fld, "FolderPath", nm)) & " (" & Format$(n, "#,##0") & " items) - see " & _
+            "SKIP_JUNK_AND_SYSTEM_FOLDERS and SKIP_FOLDER_NAMES at the top of the code."
+    If n = 0 Then Exit Sub
+    If InStr(1, "|" & SKIP_FOLDER_NAMES & "|", "|" & nm & "|", vbTextCompare) = 0 Then
+        On Error Resume Next                                  ' of the system folders, only Junk Email has mail in it
+        Set junk = fld.Store.GetDefaultFolder(OL_FOLDER_JUNK) ' READ-ONLY
+        If junk Is Nothing Then Exit Sub
+        If StrComp(CStr(junk.EntryID), CStr(fld.EntryID), vbTextCompare) <> 0 Then Exit Sub
+        On Error GoTo 0
+    End If
+    mLeftOut = JoinText(mLeftOut, nm & " (" & Format$(n, "#,##0") & ")", ", ")
+End Sub
+
+Private Function NewJob() As Long
+    If mJobCount = 0 Then
+        ReDim mJobs(1 To 32)
+    ElseIf mJobCount >= UBound(mJobs) Then
+        ReDim Preserve mJobs(1 To mJobCount * 2)
+    End If
+    mJobCount = mJobCount + 1
+    NewJob = mJobCount
+End Function
+
+' Lists one folder (job j).  Outlook's Table object gives every item's ID,
 ' dates and flags without opening the item, a few hundred rows at a time, so
 ' emails already archived (or outside the age limits) are passed over at
-' almost no cost and only new ones are opened.  relFolder "" means a search
-' folder: each email is then archived under the folder it is really in.
-' Returns False if the folder cannot give a table (the caller then uses the
-' slower item-by-item way).
-Private Function ProcessFolderItemsFast(ByVal fld As Object, ByVal relFolder As String) As Boolean
-    Dim tbl As Object, rows As Variant, r As Long, storeId As String, label As String
-    Dim batchFailures As Long, itemFailures As Long, opened As Long, failed As Long, problem As String
-    Dim seenBefore As Long, alreadyBefore As Long, outBefore As Long, copiedBefore As Long, pending As Collection
+' almost no cost.  A folder that gives no usable table is gone through item by
+' item in step 2 instead.
+Private Sub ListFolderItems(ByVal fld As Object, ByVal j As Long)
+    Dim tbl As Object, rows As Variant, r As Long, failures As Long, anyFailed As Boolean, listed As Long
+    Dim doneBefore As Long
+
+    mJobs(j).FolderId = CStr(GetProp(fld, "EntryID", ""))     ' READ-ONLY
+    mJobs(j).StoreId = CStr(GetProp(fld, "StoreID", ""))      ' READ-ONLY
+    ForgetListed j
+    doneBefore = mPhaseDone
+    SetWhere mJobs(j).Label
 
     On Error GoTo NoTable
     Set tbl = fld.GetTable()                                  ' READ-ONLY
@@ -4248,69 +5179,241 @@ Private Function ProcessFolderItemsFast(ByVal fld As Object, ByVal relFolder As 
     tbl.Columns.Add "SentOn"
     tbl.Columns.Add "CreationTime"
     tbl.Columns.Add PR_MESSAGE_FLAGS
-    storeId = CStr(fld.StoreID)
-    label = relFolder
-    If Len(label) = 0 Then label = FolderRelPath(fld) & " (search folder)"
-    LogInfo "Folder: " & label & " (" & tbl.GetRowCount & " items)"
-    SetWhere label
-    SetStep "Checking " & Format$(tbl.GetRowCount, "#,##0") & " items against the backup"
-    ProcessFolderItemsFast = True
-    seenBefore = mSeen
-    alreadyBefore = mAlready
-    outBefore = mOutOfRange
-    copiedBefore = mCopied
-    Set pending = New Collection                              ' rows that could not be opened (logged at the end)
+    mJobs(j).Items = tbl.GetRowCount
+    SetStep "Checking " & Format$(mJobs(j).Items, "#,##0") & " items against the backup"
 
 NextBatch:
     On Error GoTo BatchFailed
     Do Until tbl.EndOfTable
         rows = Empty
         rows = tbl.GetArray(SCAN_BATCH)                       ' READ-ONLY: the next rows' IDs, dates and flags
-        batchFailures = 0
         If Not IsArray(rows) Then GoTo GiveUp                 ' (should not happen before the end)
+        If UBound(rows, 1) < LBound(rows, 1) Then GoTo GiveUp
+        failures = 0
         For r = LBound(rows, 1) To UBound(rows, 1)
-            If StopRequested() Then
-                LogRowProblems pending
-                Exit Function
-            End If
-            problem = ""
-            If ScanRow(rows, r, storeId, relFolder, problem) Then
-                itemFailures = 0
-                opened = opened + 1
-            Else
-                pending.Add problem
-                itemFailures = itemFailures + 1
-                failed = failed + 1
-                If itemFailures >= MAX_ITEM_FAILURES Then GoTo GiveUp
-            End If
-            ShowProgress label
+            If Not ListRow(rows, r, j) Then GoTo GiveUp       ' (a row that cannot be used)
+            listed = listed + 1
         Next
+        If mListing Then PhaseDone doneBefore + listed
+        If StopRequested() Then Exit Sub
     Loop
-    If failed > 0 And opened = 0 Then GoTo GiveUp             ' not one row could be used: the slow way may work
-    LogRowProblems pending
-    Exit Function
+    If anyFailed And listed < mJobs(j).Items Then GoTo GiveUp ' (some rows were not read: none may be left out)
+    mAlready = mAlready + mJobs(j).Already
+    mOutOfRange = mOutOfRange + mJobs(j).OutOfRange
+    Exit Sub
 
 BatchFailed:
-    batchFailures = batchFailures + 1
-    mErrors = mErrors + 1
-    LogWarn "Part of " & label & " could not be read: " & Err.Description
-    If batchFailures < MAX_SCAN_FAILURES Then
+    failures = failures + 1
+    anyFailed = True
+    LogWarn "Part of " & mJobs(j).Label & " could not be read: " & Err.Description
+    If failures < MAX_SCAN_FAILURES Then
         Resume NextBatch                                      ' (block If: LibreOffice cannot read it on one line)
     End If
     Resume GiveUp
-GiveUp:
-    ' The quick way does not work for this folder: the caller goes through it
-    ' item by item instead (what is archived already is passed over), so no
-    ' email is left out.
-    LogWarn "The quick way through " & label & " failed - going through it item by item" & _
-            IIf(failed > 0, " (" & failed & " item(s) could not be opened the quick way)", "") & "."
-    mSeen = seenBefore                                        ' (the item-by-item way counts them all again,
-    mAlready = alreadyBefore - (mCopied - copiedBefore)       '  those archived just now as already there)
-    mOutOfRange = outBefore
-    ProcessFolderItemsFast = False
-    Exit Function
 NoTable:
-    ' A table could not be made: nothing was done yet, so the caller uses the item-by-item way.
+    Resume OneByOne                                           ' (a kind of folder without tables)
+GiveUp:
+    LogWarn "The list of " & mJobs(j).Label & " could not be used - going through it item by item."
+OneByOne:
+    On Error GoTo 0                                           ' (an error from here on goes to the caller)
+    ForgetListed j
+    mJobs(j).ItemByItem = True
+    Set mJobs(j).Folder = fld
+    mJobs(j).Items = fld.Items.Count                          ' READ-ONLY
+    If mListing Then PhaseDone doneBefore + mJobs(j).Items
+End Sub
+
+' Empties job j, to be listed (again).
+Private Sub ForgetListed(ByVal j As Long)
+    If mJobs(j).FirstNew > 0 And mJobs(j).FirstNew + mJobs(j).NewCount - 1 = mNewCount Then
+        mNewCount = mJobs(j).FirstNew - 1                     ' (its IDs are the last ones: their room is used again)
+    End If
+    mJobs(j).ItemByItem = False
+    mJobs(j).Items = 0
+    mJobs(j).Already = 0
+    mJobs(j).OutOfRange = 0
+    mJobs(j).NewCount = 0
+    mJobs(j).FirstNew = mNewCount + 1
+End Sub
+
+' One row of a folder's table: archived already, outside the age limits,
+' waiting to be sent - or new.  False if the row cannot be used.
+Private Function ListRow(rows As Variant, ByVal r As Long, ByVal j As Long) As Boolean
+    Dim eid As String, d As Date, flags As Variant
+
+    On Error GoTo Failed
+    eid = CStr(TableValue(rows, r, 0) & "")
+    If Len(eid) = 0 Then Exit Function
+    d = ValidDate(TableValue(rows, r, 1))
+    If d = 0 Then d = ValidDate(TableValue(rows, r, 2))
+    If d = 0 Then d = ValidDate(TableValue(rows, r, 3))
+    If d > 0 And (mOldest = 0 Or d < mOldest) Then mOldest = d
+    If mExported.Exists(eid) Then
+        mJobs(j).Already = mJobs(j).Already + 1
+        ListRow = True
+        Exit Function
+    End If
+    If Not InDateRangeRoughly(d) Then
+        mJobs(j).OutOfRange = mJobs(j).OutOfRange + 1
+        ListRow = True
+        Exit Function
+    End If
+    flags = TableValue(rows, r, 4)
+    ListRow = True
+    If IsNumeric(flags) Then
+        If (CLng(flags) And MSGFLAG_SUBMIT) <> 0 Then         ' just being sent: never opened, and not counted
+            mJobs(j).Items = mJobs(j).Items - 1
+            Exit Function
+        End If
+    End If
+    If mNewCount = 0 Then
+        ReDim mNewIds(1 To 256)
+        ReDim mNewDates(1 To 256)
+    ElseIf mNewCount >= UBound(mNewIds) Then
+        ReDim Preserve mNewIds(1 To mNewCount * 2)
+        ReDim Preserve mNewDates(1 To mNewCount * 2)
+    End If
+    mNewCount = mNewCount + 1
+    mNewIds(mNewCount) = eid
+    mNewDates(mNewCount) = d
+    mJobs(j).NewCount = mJobs(j).NewCount + 1
+    Exit Function
+Failed:
+    ListRow = False
+End Function
+
+' One value of a folder's table.  (The tests' stand-in gives a list of rows
+' instead of a grid.)
+Private Function TableValue(rows As Variant, ByVal r As Long, ByVal c As Long) As Variant
+    If mTestHooks Is Nothing Then
+        TableValue = rows(r, c)
+    Else
+        TableValue = rows(r)(c)
+    End If
+End Function
+
+' Step 2: archives what step 1 listed, folder by folder.
+Private Sub ArchiveListedEmails()
+    Dim j As Long
+
+    If mCancel Then Exit Sub
+    mSeen = 0
+    If mTotal = 0 Then
+        LogInfo "There is nothing new to archive."
+        Exit Sub
+    End If
+    SetPhase 2, "Archiving the new emails", mTotal
+    For j = 1 To mJobCount
+        If StopRequested() Then Exit For
+        If mJobs(j).ItemByItem Then
+            ArchiveItemByItem j
+        ElseIf mJobs(j).NewCount > 0 Then
+            ArchiveListedFolder j
+        End If
+    Next
+End Sub
+
+' One more email (or item) of step 2 is done.
+Private Sub CountDone()
+    mSeen = mSeen + 1
+    If mSeen > mTotal Then mTotal = mSeen
+    mPhaseTotal = mTotal
+    PhaseDone mSeen
+End Sub
+
+' The new emails of one folder (job j).  A long run may find that emails were
+' moved or deleted since they were listed: one that is gone is passed over; if
+' many are, the folder is listed again.  And if its emails cannot be opened by
+' their IDs at all, it is gone through item by item, so that none is left out.
+Private Sub ArchiveListedFolder(ByVal j As Long)
+    Dim i As Long, inARow As Long, opened As Long, gone As Long, problem As String, pending As Collection
+    Dim seenBefore As Long, copiedBefore As Long, alreadyBefore As Long, outBefore As Long, listedAgain As Boolean
+
+    seenBefore = mSeen
+    copiedBefore = mCopied
+    alreadyBefore = mAlready - mJobs(j).Already
+    outBefore = mOutOfRange - mJobs(j).OutOfRange
+    SetWhere mJobs(j).Label
+    LogInfo "Folder: " & mJobs(j).Label & " (" & Format$(mJobs(j).NewCount, "#,##0") & " new of " & _
+            Format$(mJobs(j).Items, "#,##0") & " items)"
+FromTheStart:
+    Set pending = New Collection                              ' emails that could not be opened (logged at the end)
+    inARow = 0
+    opened = 0
+    gone = 0
+    For i = mJobs(j).FirstNew To mJobs(j).FirstNew + mJobs(j).NewCount - 1
+        If StopRequested() Then
+            LogRowProblems pending
+            Exit Sub
+        End If
+        Select Case ArchiveListed(j, i, problem)
+        Case 0
+            opened = opened + 1
+            inARow = 0
+        Case 1
+            pending.Add problem
+            inARow = inARow + 1
+        Case Else
+            gone = gone + 1
+            inARow = inARow + 1
+        End Select
+        CountDone
+        If inARow >= MAX_ITEM_FAILURES Then Exit For
+    Next
+    If inARow < MAX_ITEM_FAILURES And (opened > 0 Or pending.Count + gone = 0) Then
+        LogRowProblems pending
+        mGone = mGone + gone
+        If gone > 0 Then
+            LogInfo gone & " email(s) of " & mJobs(j).Label & " were moved or deleted in Outlook during this run. The " & _
+                    "next run finds those that were moved."
+        End If
+        Exit Sub
+    End If
+
+    ' not one could be opened, or very many in a row could not
+    mTotal = mTotal - mJobs(j).NewCount
+    mSeen = seenBefore
+    mAlready = alreadyBefore - (mCopied - copiedBefore)       ' (those archived just now are found there again)
+    mOutOfRange = outBefore
+    If Not listedAgain Then
+        listedAgain = True
+        LogInfo "Emails of " & mJobs(j).Label & " are not where they were when they were listed, so the folder is " & _
+                "listed again."
+        If ListAgain(j) Then
+            If Not mJobs(j).ItemByItem Then
+                mTotal = mTotal + mJobs(j).NewCount
+                If mTotal < mSeen Then mTotal = mSeen
+                GoTo FromTheStart
+            End If
+            mTotal = mTotal + mJobs(j).Items
+            ArchiveItemByItem j
+            Exit Sub
+        End If
+    End If
+    LogWarn "The quick way through " & mJobs(j).Label & " failed - going through it item by item."
+    Set mJobs(j).Folder = JobFolder(j)
+    If mJobs(j).Folder Is Nothing Then
+        mErrors = mErrors + 1
+        LogError "The folder " & mJobs(j).Label & " cannot be opened any more; the next run tries again."
+        Exit Sub
+    End If
+    mJobs(j).ItemByItem = True
+    mJobs(j).Items = mJobs(j).Folder.Items.Count              ' READ-ONLY
+    mTotal = mTotal + mJobs(j).Items
+    ArchiveItemByItem j
+End Sub
+
+Private Function JobFolder(ByVal j As Long) As Object
+    On Error Resume Next
+    Set JobFolder = OutlookSession().GetFolderFromID(mJobs(j).FolderId, mJobs(j).StoreId)   ' READ-ONLY
+End Function
+
+Private Function ListAgain(ByVal j As Long) As Boolean
+    Dim fld As Object
+    Set fld = JobFolder(j)
+    If fld Is Nothing Then Exit Function
+    ListFolderItems fld, j
+    ListAgain = True
 End Function
 
 ' The rows of a folder's table that could not be opened: each one is an error.
@@ -4324,66 +5427,53 @@ Private Sub LogRowProblems(ByVal pending As Collection)
     Next
 End Sub
 
-' One row of a folder's table: passed over if the email is archived
-' already, outside the age limits, or waiting to be sent; otherwise the email is
-' opened and archived.  False if it could not be opened.
-Private Function ScanRow(rows As Variant, ByVal r As Long, ByVal storeId As String, _
-                         ByVal relFolder As String, problem As String) As Boolean
-    Dim eid As String, d As Date, flags As Long, it As Object, rel As String
+' Opens and archives one listed email (number i of job j).  0 = opened, 1 = it
+' could not be opened (problem says why), 2 = it is not there any more.
+Private Function ArchiveListed(ByVal j As Long, ByVal i As Long, problem As String) As Long
+    Dim it As Object, rel As String, errNum As Long, errText As String, leftOut As Boolean
 
-    ScanRow = True
+    problem = ""
     On Error GoTo Failed
-    eid = CStr(rows(r, 0) & "")
-    If mExported.Exists(eid) Then
-        mSeen = mSeen + 1
-        mAlready = mAlready + 1
-        Exit Function
+    Set it = OutlookSession().GetItemFromID(mNewIds(i), mJobs(j).StoreId)   ' READ-ONLY
+    If Not mOtherIds Then
+        If CStr(GetProp(it, "EntryID", mNewIds(i))) <> mNewIds(i) Then      ' READ-ONLY
+            mOtherIds = True
+            LogInfo "This mailbox lists its emails under temporary IDs, so those in the backup already are counted as " & _
+                    "new until they are looked at (which takes a moment each)."
+        End If
     End If
-    d = ValidDate(rows(r, 1))
-    If d = 0 Then d = ValidDate(rows(r, 2))
-    If d = 0 Then d = ValidDate(rows(r, 3))
-    If Not InDateRangeRoughly(d) Then
-        mSeen = mSeen + 1
-        mOutOfRange = mOutOfRange + 1
-        Exit Function
-    End If
-    If IsNumeric(rows(r, 4)) Then flags = CLng(rows(r, 4))
-    If (flags And MSGFLAG_SUBMIT) <> 0 Then
-        mSeen = mSeen + 1                                     ' waiting in the Outbox: never opened
-        Exit Function
-    End If
-
-    Set it = OutlookSession().GetItemFromID(eid, storeId)  ' READ-ONLY
-    rel = relFolder
-    If Len(rel) = 0 Then rel = ItemFolderRelPath(it)         ' (a search folder: the email's own folder)
-    If Len(rel) = 0 Then
-        mSeen = mSeen + 1
-    Else
-        ProcessItem it, rel                                   ' (checks the exact date itself)
-    End If
+    rel = mJobs(j).RelFolder
+    If Len(rel) = 0 Then rel = ItemFolderRelPath(it, leftOut)   ' (a search folder: the email's own folder)
+    If Len(rel) > 0 Then ProcessItem it, rel                  ' (checks the exact date itself)
+    If leftOut Then mJobs(j).Items = mJobs(j).Items - 1       ' (that one is left out, so the email is not counted)
     Set it = Nothing                                          ' frees it (Exchange limits open items)
     Exit Function
 
 Failed:
-    ScanRow = False
-    mSeen = mSeen + 1
-    problem = "An item" & IIf(Len(relFolder) > 0, " in " & relFolder, "") & IIf(d > 0, " dated " & _
-              Left$(IsoDateTime(d), 16), "") & " could not be opened (" & Err.Description & _
-              "); it is tried again in the next run."
+    errNum = Err.Number
+    errText = Err.Description
+    If errNum = MAPI_NOT_FOUND Or InStr(1, errText, "could not be found", vbTextCompare) > 0 Then
+        ArchiveListed = 2
+    Else
+        ArchiveListed = 1
+        problem = "An item in " & mJobs(j).Label & IIf(mNewDates(i) > 0, " dated " & _
+                  Left$(IsoDateTime(mNewDates(i)), 16), "") & " could not be opened (" & errText & _
+                  "); it is tried again in the next run."
+    End If
 End Function
 
-' The Email Files folder of an email seen through a search folder: the folder it
-' is really in.  "" if that is the Outbox (never read), a folder that is
-' skipped (Junk Email, SKIP_FOLDER_NAMES ...) or cannot be told.
-Private Function ItemFolderRelPath(ByVal it As Object) As String
+Private Function ItemFolderRelPath(ByVal it As Object, leftOut As Boolean) As String
     Dim fld As Object
+    leftOut = False
     On Error Resume Next
     Set fld = it.Parent                                       ' READ-ONLY: the folder it is in
     On Error GoTo 0
-    If fld Is Nothing Then Exit Function
-    If IsOutbox(fld) Then Exit Function
-    If IsSkippedFolder(fld) Then Exit Function
-    ItemFolderRelPath = FolderRelPath(fld)
+    If fld Is Nothing Then
+        LogWarn "An email in a search folder was not archived, as its own folder could not be read; the next run tries again."
+        Exit Function
+    End If
+    leftOut = (IsOutbox(fld) Or IsSkippedFolder(fld))
+    If Not leftOut Then ItemFolderRelPath = FolderRelPath(fld)
 End Function
 
 ' A search folder only shows emails that are really in other folders.
@@ -4399,34 +5489,41 @@ Private Function IsSearchFolder(ByVal fld As Object) As Boolean
 Done:
 End Function
 
-' The item-by-item way (older Outlook versions, or stores without tables).
-Private Sub ProcessFolderItems(ByVal fld As Object, ByVal relFolder As String)
-    Dim itms As Object, it As Object, i As Long, n As Long, rel As String
+' The item-by-item way through a folder (job j), for stores without tables.
+Private Sub ArchiveItemByItem(ByVal j As Long)
+    Dim itms As Object, it As Object, i As Long, n As Long, rel As String, leftOut As Boolean
 
     On Error Resume Next
-    Set itms = fld.Items                                      ' READ-ONLY
+    Set itms = mJobs(j).Folder.Items                          ' READ-ONLY
     On Error GoTo 0
-    If itms Is Nothing Then Exit Sub
+    If itms Is Nothing Then
+        mErrors = mErrors + 1
+        LogError "The folder " & mJobs(j).Label & " cannot be opened; the next run tries again."
+        Exit Sub
+    End If
     n = itms.Count
-    LogInfo "Folder: " & IIf(Len(relFolder) > 0, relFolder, FolderRelPath(fld) & " (search folder)") & " (" & n & " items)"
+    SetWhere mJobs(j).Label
+    LogInfo "Folder: " & mJobs(j).Label & " (" & n & " items, looked at one by one)"
     For i = 1 To n
-        If StopRequested() Then Exit Sub
+        If StopRequested() Then Exit For
         Set it = Nothing
         On Error Resume Next
         Set it = itms.Item(i)                                 ' READ-ONLY
         On Error GoTo 0
         If it Is Nothing Then
-            mSeen = mSeen + 1
             mErrors = mErrors + 1
-            LogError "Item " & i & " of " & relFolder & " could not be opened; it is tried again in the next run."
+            LogError "Item " & i & " of " & mJobs(j).Label & " could not be opened; it is tried again in the next run."
         Else
-            rel = relFolder
-            If Len(rel) = 0 Then rel = ItemFolderRelPath(it)
-            If Len(rel) = 0 Then mSeen = mSeen + 1 Else ProcessItem it, rel
+            rel = mJobs(j).RelFolder
+            leftOut = False
+            If Len(rel) = 0 Then rel = ItemFolderRelPath(it, leftOut)
+            If Len(rel) > 0 Then ProcessItem it, rel
+            If leftOut Then mJobs(j).Items = mJobs(j).Items - 1
         End If
         Set it = Nothing                                      ' frees it (Exchange limits open items)
-        ShowProgress relFolder
+        CountDone
     Next
+    Set mJobs(j).Folder = Nothing
 End Sub
 
 ' Opening a message that is waiting in the Outbox can stop it from being sent,
@@ -4480,9 +5577,7 @@ Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
     Dim info As MailInfo, txn As EmailTxn, eid As String, d As Date, results As Object, saved As String
     Dim inTransaction As Boolean, errNum As Long, errText As String
 
-    mSeen = mSeen + 1
     On Error GoTo Failed
-
     eid = CStr(GetProp(it, "EntryID", ""))                    ' READ-ONLY
     If Len(eid) > 0 Then
         If mExported.Exists(eid) Then
@@ -4496,14 +5591,20 @@ Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
         Exit Sub
     End If
 
-    SetStep "Reading the email"
+    SetStepNow "Reading the email"
     mEmailRef = Left$(IsoDateTime(d), 16) & ", in " & relFolder   ' (until its details are read)
+    If CLng(GetProp(it, "DownloadState", 1)) = OL_HEADER_ONLY Then       ' READ-ONLY
+        mNotDownloaded = mNotDownloaded + 1
+        LogInfo "Not archived yet: Outlook has fetched only the header of this email so far (""" & _
+                CStr(GetProp(it, "Subject", "")) & """). A later run archives it."                 ' READ-ONLY
+        GoTo Done
+    End If
+    If Not BeginTransaction(eid, relFolder, txn) Then GoTo Done          ' 4. staging transaction
+    inTransaction = True
     ReadMailInfo it, info
     SetEmail info
     mEmailRef = EmailDescription(info, relFolder)             ' every warning and error names this email
-
-    If Not BeginTransaction(info, relFolder, txn) Then GoTo Done         ' 4. staging transaction
-    inTransaction = True
+    NoteTransactionDetails txn, info
     StageEmail it, info, txn, relFolder                                  ' 5. .msg copy and email PDF (validated)
     StageAttachments it, info, txn, relFolder                            ' 6. attachments and their PDF copies
     txn.Status = DecideStatus(txn)                                       ' 7. what passed validation
@@ -4513,6 +5614,7 @@ Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
         GoTo Done
     End If
     SetStep "Copying to " & FILES_DIR
+    NoteStep txn, STEP_COMMIT
     Set results = CommitTransaction(txn, info, relFolder)                ' 8. commit to Email Files
     WriteIndexRow info, relFolder, txn, results                          ' 9. the index row
     DeleteFileQuietly txn.Dir & "\" & TXN_COMMITTED_FILE                ' (archived: nothing to undo any more)
@@ -4614,8 +5716,8 @@ Private Sub OpenProgressWindow(ByVal title As String)
     If Not mProgressShared Then
         mProgressWord.Visible = True
         mProgressWord.WindowState = 0                         ' normal size
-        mProgressWord.Width = 560
-        mProgressWord.Height = 330
+        mProgressWord.Width = 580
+        mProgressWord.Height = 400
     End If
     mProgressOpen = True
     BuildProgressDocument
@@ -4639,7 +5741,12 @@ Private Sub BuildProgressDocument()
     mBarPct = -2
     doc.Content.Text = mProgressTitle & vbCr & "Starting" & vbCr & " " & vbCr & " " & vbCr & " " & vbCr & _
                        "Close this window to stop safely - everything archived so far is kept, and the next " & _
-                       "run carries on where this one stopped. Your mailbox is not changed."
+                       "run carries on where this one stopped. Your mailbox is not changed." & vbCr & _
+                       "Has nothing moved for 10 minutes? Then Word or Excel is stuck on this email. Look for a " & _
+                       "message from it behind the other windows (Alt+Tab) and answer it. If there is none, press " & _
+                       "Ctrl+Shift+Esc and, under ""Background processes"" (not under ""Apps"" - that is this window), " & _
+                       "end Microsoft Word or Microsoft Excel. The backup then goes on by itself: this email gets a " & _
+                       "simpler PDF, and its exact .msg copy is kept as always."
     names = Array("Phase", "Line", "Now")
     paras = Array(2, 4, 5)
     For i = 0 To 2
@@ -4653,9 +5760,11 @@ Private Sub BuildProgressDocument()
     doc.Paragraphs(2).Range.Font.Size = 11
     doc.Paragraphs(4).Range.Font.Size = 11
     doc.Paragraphs(5).SpaceBefore = 8
-    doc.Paragraphs(6).Range.Font.Size = 8
-    doc.Paragraphs(6).Range.Font.Color = RGB(110, 110, 110)
-    doc.Paragraphs(6).SpaceBefore = 12
+    For i = 6 To 7
+        doc.Paragraphs(i).Range.Font.Size = 8
+        doc.Paragraphs(i).Range.Font.Color = RGB(110, 110, 110)
+        doc.Paragraphs(i).SpaceBefore = IIf(i = 6, 12, 4)
+    Next
 
     ' the bar goes in place of the empty paragraph 3
     On Error Resume Next                                      ' (no bar is better than no window)
@@ -4824,10 +5933,11 @@ Private Function UpdatePortfolio(ByVal kind As Long, ByVal state As Object, ByVa
     Dim keys() As String, rowFiles() As Long, rowBytes() As Double, rowKey() As Double, rowCount As Long
     Dim lineToPart() As Long, partSig() As String, partFiles() As Long, partCount As Long, want() As Boolean
     Dim part As Long, nm As String, target As String, toWrite As Long, filesToWrite As Long, done As Long
-    Dim written As Long, failed As Long, first As String
+    Dim written As Long, failed As Long, first As String, stepNo As Long
 
     first = PortfolioPartName(kind, 1)
-    SetPhase "Checking " & FILES_DIR & " for " & first, mExported.Count
+    stepNo = IIf(kind = PF_EML, 5, 3)
+    SetPhase stepNo, "Checking " & FILES_DIR & " for " & first, mExported.Count
     SetStep "Reading the index"
     rowCount = ScanIndexForPortfolio(kind, keys, rowFiles, rowBytes, rowKey)
     If mCancel Then Exit Function
@@ -4862,7 +5972,7 @@ Private Function UpdatePortfolio(ByVal kind As Long, ByVal state As Object, ByVa
     Next
 
     If toWrite > 0 Then
-        SetPhase "Updating " & first, filesToWrite
+        SetPhase stepNo, "Updating " & first, filesToWrite
         LogInfo "Portfolio: writing " & toWrite & " of the " & partCount & " part(s) of " & first & ", " & _
                 Format$(filesToWrite, "#,##0") & " files."
         EnsurePathExists PortfolioTempDir()
@@ -5613,7 +6723,7 @@ Private Sub MakeMissingEmlFiles()
     Set kept = NewDictionary(vbTextCompare)
     Set failedNow = NewDictionary(vbTextCompare)
     Set todo = New Collection
-    SetPhase "Checking " & FILES_DIR & " for .eml copies", mExported.Count
+    SetPhase 4, "Checking " & FILES_DIR & " for .eml copies", mExported.Count
     SetStep "Reading the index"
     Set ts = mFso.OpenTextFile(mIndexPath, 1, False, -1)
     If Not ts.AtEndOfStream Then ts.SkipLine
@@ -5652,7 +6762,7 @@ Private Sub MakeMissingEmlFiles()
     End If
 
     If todo.Count > 0 Then
-        SetPhase "Making the .eml copies", todo.Count
+        SetPhase 4, "Making the .eml copies", todo.Count
         LogInfo "Making the .eml copies of " & todo.Count & " email(s)."
         For Each rowText In todo
             If StopRequested() Then Exit For

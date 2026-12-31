@@ -12,6 +12,7 @@ Run it again whenever you like: it adds only what is new and brings both portfol
 
 - **Your mailbox is never changed.** The macro only reads from Outlook and writes copies to disk. [Details below.](#your-mailbox-stays-untouched)
 - **Your folders are kept.** Every Outlook folder and custom subfolder appears under the same name, in `Email Files` and inside the portfolio.
+- **One bad email can't stop it.** Each step is noted on disk before it starts, so if Word or Outlook gets stuck on an email, the program goes around it. [Details below.](#if-it-gets-stuck)
 - **Made for Microsoft environments.** It uses only Microsoft's own components and no Win32 API calls, scripts or command lines, so it runs on managed Microsoft 365 PCs. [Details below.](#microsoft-environment)
 - **Nothing to download or install.** The whole program is text that you copy from this page and paste into Outlook's own VBA editor: no download, no installer, no add-in, no admin rights, and no `.bas` file for an email filter to strip. [How, step by step.](#copy-and-paste-nothing-to-download)
 
@@ -65,7 +66,7 @@ Its macros have names of their own and it remembers its own folders, so it is ne
 ## Quick start
 
 1. Copy all of [`OutlookEmailExtractor-VBA.txt`](OutlookEmailExtractor-VBA.txt) and paste it into a new module in Outlook's VBA editor, as [above](#copy-and-paste-nothing-to-download).
-2. Run **ExportEmailsToBackup** (Alt+F8), choose a folder or a whole mailbox, choose the backup folder, and leave it running. The first run in a backup folder starts by checking Word, Excel, PowerPoint and the folder on *this* PC. A small progress window shows a bar with the percentage, the time left and what it is doing; close that window to stop safely.
+2. Run **ExportEmailsToBackup** (Alt+F8), choose a folder or a whole mailbox, choose the backup folder, and leave it running. The first run in a backup folder starts by checking Word, Excel, PowerPoint and the folder on *this* PC. A small progress window shows a bar with the percentage, the time left and what it is doing; close that window to stop safely. The message at the end says how many of your emails are in the backup, and why any are not.
 3. Open **`Email Archive.pdf`** (or **`Email Archive (EML).pdf`**) in Acrobat or Acrobat Reader.
 4. Run **ExportEmailsToBackup** again whenever you like. It asks one question, *Update as last time?*, adds what is new and brings both portfolios up to date. That is the whole routine: one macro, run regularly.
 
@@ -127,18 +128,18 @@ All the code is in one file, [`OutlookEmailExtractor-VBA.txt`](OutlookEmailExtra
 | Block | What it does |
 |---|---|
 | **1 Global configuration** | All settings, and the paths: `Email Files` mirrors the Outlook folders and custom subfolders. Also `CleanFileName`, `EnsurePathExists`, and the time stamp `yyyy-mm-dd_hhmmss`. |
-| **2 Staging & transaction safety** | Each email is built in its own staging folder (`_System\Staging\txn_…\email\`, `\attachments\`). A file gets a `.success` flag only once validated, and nothing reaches `Email Files` before that. A failed email stays in staging and is tried again in the next run; after 3 failed runs it is skipped. |
+| **2 Staging & transaction safety** | Each email is built in its own staging folder (`_System\Staging\txn_…\email\`, `\attachments\`). A file gets a `.success` flag only once validated, and nothing reaches `Email Files` before that. A failed email stays in staging and is tried again in the next run; after 3 failed runs it is skipped. The step being done is noted there too, so that a run that got stuck is not stuck again. |
 | **3 Commit engine** | Moves the flagged files into `Email Files`: the `.msg` copy, the email PDF, the attachments and their PDF copies. Nothing is ever overwritten. Every commit is journaled, so one cut short by a crash is undone on the next run. |
-| **4 Conversion engine** | The email itself goes through its HTML and Word, and rich-text email through Outlook's RTF copy. Word, RTF and text attachments use Word's `ExportAsFixedFormat`, Excel uses Excel's `ExportAsFixedFormat`, and PowerPoint uses *SaveAs PDF*. Attached emails are converted like emails. PDFs are used as they are; pictures, archives and anything else are kept as the original. Each program is restarted every 200 files and closed at the end. |
+| **4 Conversion engine** | The email itself goes through its HTML and Word, and rich-text email through Outlook's RTF copy. Word, RTF and text attachments use Word's `ExportAsFixedFormat`, Excel uses Excel's `ExportAsFixedFormat`, and PowerPoint uses *SaveAs PDF*. Attached emails are converted like emails. PDFs are used as they are; pictures, archives and anything else are kept as the original. An email Word cannot lay out gets a simple PDF of its text instead. Each program is restarted every 100 files and closed at the end. |
 | **5 Validation & retry** | A PDF must exist, be at least 2 KB, and have a `%PDF` header and `%%EOF` end. Each conversion gets up to 3 attempts, with a cool-down and a fresh copy of the program between them. |
 | **6 Logging** | The event logs (`Events.log`, `Problems.log`), the index of archived emails (`_System\EmailIndex.tsv`), and the progress window. |
-| **7 Master orchestration** | The macros and the flow: list the folders → skip what is done → stage → convert → validate → commit → index → clean staging → repeat. At the end it makes the `.eml` copies and brings the portfolios up to date. |
+| **7 Master orchestration** | The macros and the flow: bring Outlook up to date → list the folders → skip what is done → stage → convert → validate → commit → index → clean staging → repeat. At the end it makes the `.eml` copies and brings the portfolios up to date. |
 | **8 The portfolios** | `Email Archive.pdf` and `Email Archive (EML).pdf`, made from `Email Files` by the PDF Portfolio writer at the end of the same code (Block 8b). Acrobat is not needed for this. Block 8a makes the `.eml` copies: plain VBA writes the standard email format (MIME, UTF-8, base64), from the `.msg` copy on disk. |
 
 | Status | Meaning |
 |---|---|
 | **Success** | The email PDF, the `.msg` copy, every attachment, and every PDF copy that could be made were validated and archived. |
-| **Partial** | The email PDF was archived, but the `.msg` copy, an attachment or one of its PDF copies failed. The failed part stays in `_System\Staging\_Failed`, with a `FAILED.txt` explaining why, and `Logs\Problems.log` names it. |
+| **Partial** | The email PDF was archived, but it shows only the text (Word could not lay out the email in full), or the `.msg` copy, an attachment or one of its PDF copies failed. The failed part stays in `_System\Staging\_Failed`, with a `FAILED.txt` explaining why, and `Logs\Problems.log` names it. |
 | **OriginalOnly** | No PDF could be made of the email (for example, Word is missing or the email is encrypted). Its `.msg` copy and attachments were still archived. |
 
 ### The portfolios
@@ -181,7 +182,8 @@ The macro is built to run as fast and smoothly as Outlook allows:
 
 - **Already-archived emails cost almost nothing.** Each folder is listed with Outlook's Table object, a few hundred rows at a time, which gives every item's ID and date without opening it. Only new emails are opened. A monthly run over years of mail spends its time on the new emails only.
 - **The portfolio is rewritten only where something changed**, and new mail only ever changes its last part.
-- **Office programs start once** and are reused, with a fresh copy every 200 files so long runs stay healthy. Remote pictures are never downloaded, so a slow web server can't hold things up.
+- **Office programs start once** and are reused, with a fresh copy every 100 files so long runs stay healthy. Remote pictures are never downloaded, so a slow web server can't hold things up.
+- **Nothing endless goes to Word or Excel.** Forms, players and scripts in an email's page are taken out first; very long text files (`MAX_TEXT_CONVERT_MB`) and workbooks that would fill more than 1,000 pages (`MAX_EXCEL_PAGES`) are kept as originals.
 - **PDFs are exported untagged** (`TAGGED_PDF = False`), which is noticeably faster. Text search in Acrobat works the same.
 - **Small, quick checks:** staged files have short plain names, so validation reads only the start and end of each PDF, whatever its size.
 - **It stays smooth:** Outlook keeps responding between emails, and brief file locks by virus scanners are retried instead of failing.
@@ -210,9 +212,11 @@ Every run writes to two logs in the backup's `Logs` folder, one line per event:
 
 ```
 2026-10-13 20:41:02 | INFO  | === Outlook Email Extractor started (run 2026-10-13_204102) by ann on PC-0815, …
-2026-10-13 20:41:05 | INFO  | Folder: ann@example.com\Inbox (10220 items)
-2026-10-13 20:41:09 | INFO  | Archived (Success): Email Files\ann@example.com\Inbox\2026-10-12_163000 - Bob Jones - Plans.msg | email: 2026-10-12 16:30, Bob Jones <bob@example.com>, "Plans", in ann@example.com\Inbox
-2026-10-13 20:41:15 | WARN  | Excel could not convert 002.xlsx: … | email: 2026-10-12 17:05, Carol Diaz <carol@example.com>, "Figures", in ann@example.com\Inbox
+2026-10-13 20:41:14 | INFO  | Outlook is up to date (2 more items than at the start).
+2026-10-13 20:41:16 | INFO  | New emails to archive: 61. In the backup already: 10,159.
+2026-10-13 20:41:16 | INFO  | Folder: ann@example.com\Inbox (61 new of 10,220 items)
+2026-10-13 20:41:19 | INFO  | Archived (Success): Email Files\ann@example.com\Inbox\2026-10-12_163000 - Bob Jones - Plans.msg | email: 2026-10-12 16:30, Bob Jones <bob@example.com>, "Plans", in ann@example.com\Inbox
+2026-10-13 20:41:25 | WARN  | Excel could not convert 002.xlsx: … | email: 2026-10-12 17:05, Carol Diaz <carol@example.com>, "Figures", in ann@example.com\Inbox
 2026-10-13 20:51:58 | INFO  | .eml copies: 61 made.
 2026-10-13 20:52:40 | INFO  | Portfolio: Email Archive.pdf written (3,412 files, 812.4 MB).
 ```
@@ -228,7 +232,8 @@ Every run writes to two logs in the backup's `Logs` folder, one line per event:
 
 - The macro **only reads** Outlook items. It never calls `Save`, `Delete`, `Move`, `Copy`, `Display` or `Send` on a mailbox item and never sets a property of one. Every line that touches an item is marked `' READ-ONLY`, and a test checks this.
 - Outlook is only asked to write copies to disk (`MailItem.SaveAs`, `Attachment.SaveAsFile`), to read properties, and to list folders.
-- The **Outbox is never read**: opening a message waiting to be sent can stop it being sent.
+- The **Outbox is never opened** (only whether something is in it is looked at): opening a message waiting to be sent can stop it being sent.
+- **Nothing is ever sent.** A run starts with Outlook's own *Send/Receive*, the same as pressing F9, to have the newest mail. If anything is waiting in an Outbox, it doesn't, because that would send it. `CHECK_FOR_NEW_MAIL_FIRST = False` turns this off.
 - For rich-text (RTF) emails, the body is never read through `HTMLBody`/`Body`. Outlook's own `.rtf` copy is used instead, because converting the body could mark an open email as changed.
 - An attached email is converted from a **temporary copy of the `.msg` file on disk**, never from the mailbox. The `.eml` copies are made the same way, from a temporary copy of each email's `.msg`.
 - **Remote content is never downloaded.** Pictures and style sheets on the internet or on network shares are removed before Word sees the email.
@@ -262,7 +267,7 @@ The macro is plain VBA that you copy and paste. There is no file to download or 
 
 To check the paste, choose *Debug > Compile Project* in the VBA editor. Nothing should happen. If an error is shown, see the [FAQ](#faq).
 
-**Updating to a new version:** open the same module, press Ctrl+A, paste the new code over it and save. Note your settings first if you changed any.
+**Updating to a new version:** open the same module, press Ctrl+A, paste the new code over it and save. Note your settings first if you changed any. Your backup stays as it is: run the macro and choose *Update as last time*.
 
 **Coming from an earlier version** (a backup with the folders `Archive` and `Adobe Portfolios` and the file `EmailLog.xlsx`): that layout is different, so the macro asks you to choose a **new, empty backup folder**. The old backup is left exactly as it is; delete it once the new one is complete.
 
@@ -283,12 +288,55 @@ To check the paste, choose *Debug > Compile Project* in the VBA editor. Nothing 
 
 A small window of its own opens while a run is going (it is a Word window, because an Outlook macro has no windows of its own). It shows:
 
-- what the run is doing: *Archiving emails – 1,234 of 10,220*, then *Making the .eml copies* and *Updating Email Archive.pdf*;
-- a **progress bar** with the **percentage** done;
-- the **time left** and the expected finishing time, worked out from the pace of the last two minutes (the pace changes a lot: thousands of already-archived emails a second, then a second or two for each new one), and the time so far;
-- the step in hand, such as *Making the email PDF* or *Saving attachment 2 of 3: Budget.xlsx*, the email (date, sender, subject) and its Outlook folder.
+- **which step** the run is at, and how much of it is done: *Step 2 of 5: Archiving the new emails – 34 of 120 done*;
+- a **progress bar** with the **percentage** of that step;
+- the **time left** for that step and when it should finish, worked out from the pace of the last few minutes. It appears after the first three emails, and gets better from there;
+- **what it is doing right now, and since when** – *Making the email PDF (since 11:08:12)* – with the email (date, sender, subject) and its Outlook folder.
 
-`SHOW_PROGRESS_WINDOW = False` runs without the window.
+The five steps:
+
+1. **Look for new emails.** Outlook is brought up to date, then every folder is compared with the backup, without opening an email. From here on the program knows how much there is to do.
+2. **Archive the new emails.** This is the long one.
+3. **Update `Email Archive.pdf`.**
+4. **Make the `.eml` copies.**
+5. **Update `Email Archive (EML).pdf`.**
+
+With `MAKE_EML_COPIES = False` there are only the first three. `SHOW_PROGRESS_WINDOW = False` runs without the window.
+
+### If it gets stuck
+
+While Word, Excel or PowerPoint works on a file, a macro can only wait for it, and the window cannot change. Most files take a second or two, and a big workbook can take minutes. But now and then Word never comes back from an email. If nothing in the window has moved for **10 minutes**:
+
+1. **Look for a message** from Word or Excel behind your other windows (Alt+Tab), and answer it. The run then goes on.
+2. **No message?** Press **Ctrl+Shift+Esc** for the Task Manager. Under *Background processes* (not under *Apps*: that one is the progress window), right-click **Microsoft Word** (or **Microsoft Excel**, if the window says it is working on a workbook) and choose **End task**. The run goes on by itself with the next step.
+3. **Outlook itself does not react?** (While Word is stuck, Outlook may say that it *is waiting for another application to complete an OLE action*: click OK, and do step 2.) Close it, or simply **restart the PC**. Then run the macro again and choose *Yes* to *Update as last time?*
+
+Nothing is lost either way. Everything archived before is kept, and the program knows which step it was stuck on, so it **goes around that step** and never waits for it again:
+
+| It was stuck on… | What you get instead |
+|---|---|
+| an email's PDF | a simple PDF with the email's details and its text. The exact `.msg` copy, the `.eml` copy and the attachments are there as always. The email is marked *Partial*. |
+| an attachment's PDF copy | the original attachment, without a PDF copy |
+| reading the email in Outlook | it is tried once more; if Outlook gets stuck on it again, that one email is skipped, and the message at the end says so. See whether you can open it in Outlook. |
+
+`Logs\Problems.log` names each of these emails. If Word gets stuck on three emails in a row, the cause is not the emails: the rest of that run makes simple PDFs, and the next run makes the full ones. Restart the PC before that run. If it goes on, check these two:
+
+- **The default printer.** Word asks it how to lay out every page, and waits if it is switched off or out of reach. Make *Microsoft Print to PDF* the default: *Settings > Bluetooth & devices > Printers & scanners*, switch off *Let Windows manage my default printer*, click *Microsoft Print to PDF*, then *Set as default*. (You can change it back after the backup.)
+- **Word itself.** Open it once by hand, and answer anything it asks (sign in, accept the licence, recover a document). Word cannot show those questions while the macro uses it unseen.
+
+### Emails are missing
+
+The message at the end of a run counts the emails: *Emails in the folders you chose: 615 – In the backup: 612*, and why the others are not. If you miss an email all the same, it is one of these:
+
+- **The run had not finished.** The newest emails are not always first. Run the macro again: it carries on.
+- **You used the test version.** It takes only the emails of the last 31 days (*Outside the age limits: …*).
+- **It is in Junk Email**, where mail from outside your organisation often ends up. Junk Email is left out (*Folders left out: Junk Email (23)*); move the emails you want to another folder, or set `SKIP_JUNK_AND_SYSTEM_FOLDERS = False`. Mail your organisation holds in *quarantine* never reaches Outlook at all.
+- **It is in another folder** than the ones you chose: rules often move mail from outside into folders of their own. Choose the whole mailbox (its name, at the top of the folder list) and *Yes* to the folders inside it.
+- **It is in another mailbox**, such as an *Online Archive* or a shared mailbox. Run the macro once more for that one, with the same backup folder.
+- **Outlook does not have it on this PC.** With Microsoft 365, Outlook often keeps only the last year (or less) on the PC, and no macro can see the rest: in Outlook the folder then ends with *Click here to view more on Microsoft Exchange*. To have all of it, choose *File > Account Settings > Account Settings*, double-click your account, move the slider **Download email for the past** to **All**, click *Next* and *Done*, and restart Outlook. Wait until the bar at the bottom says *All folders are up to date*, then run the macro again.
+- **Outlook has not downloaded it yet**: only the header is there. The program waits for the whole email rather than archive a part of it, so a later run gets it. *Send / Receive > Download Preferences > Download Full Items* makes Outlook fetch whole emails at once.
+
+**Is everything up to date before the backup starts?** Yes: each run starts with Outlook's *Send/Receive* and waits until no folder changes any more (3 minutes at most). If Outlook is offline, the program says so first.
 
 ### What deleting does
 
@@ -308,9 +356,11 @@ All settings are near the top of the code (Block 1), as `Private Const` lines. O
 | `BACKUP_ROOT` | `""` | Fixed backup folder, e.g. `"D:\MailBackup"`. If empty, you are asked, and your choice is remembered. |
 | `TIMESTAMP_FORMAT` | `"yyyy-mm-dd_hhmmss"` | The start of every file name |
 | `ONLY_OLDER_THAN_DAYS` / `ONLY_NEWER_THAN_DAYS` | `0` / `0` | Email age limits (0 = off) |
+| `CHECK_FOR_NEW_MAIL_FIRST` | `True` | Start each run with Outlook's *Send/Receive* and wait until no new mail comes in |
 | `SKIP_JUNK_AND_SYSTEM_FOLDERS` / `SKIP_FOLDER_NAMES` | `True` / `""` | Folders to leave out, e.g. `"Newsletters\|Deleted Items"` |
 | `SKIP_INLINE_IMAGES` | `True` | Leave out logos and signature pictures that are part of the text. They still show in the PDF. |
 | `CONVERT_ATTACHMENTS` / `MAX_CONVERT_MB` | `True` / `50` | Make searchable PDF copies of attachments, up to this size |
+| `MAX_TEXT_CONVERT_MB` / `MAX_EXCEL_PAGES` | `2` / `1000` | Longer text and HTML files, and workbooks that would fill more pages, are kept as originals only |
 | `CONVERT_LEGACY_OFFICE_TYPES` | `False` | Also convert `.doc .dot .rtf .xls .ppt .pps` (see [Security](#security-of-attachments)) |
 | `BLOCK_REMOTE_CONTENT` | `True` | Never download anything from the internet |
 | `FIT_WIDE_CONTENT` | `True` | Shrink pictures and tables that are wider than the page |
@@ -355,11 +405,12 @@ The report (`Logs\SetupCheck.txt`) says which part failed and why:
 
 - password-protected attachments;
 - encrypted or rights-protected (IRM / sensitivity-label) mail;
+- an email whose layout Word could not handle: its PDF shows only the text (see [If it gets stuck](#if-it-gets-stuck));
 - old binary-format attachments (kept as originals, see [Security](#security-of-attachments));
 - attachments removed by antivirus.
 
 **An email failed 3 times and is skipped.**
-`Logs\Problems.log` says why, and so does `FAILED.txt` in its folder `_System\Staging\txn_…`. Delete that folder to make the next run try again.
+`Logs\Problems.log` says why, and so does `FAILED.txt` in its folder `_System\Staging\txn_…`. Delete that folder to make the next run try again. The same goes for an email that Outlook itself got stuck on in 2 runs.
 
 **A portfolio says "NOT updated" or "could not be written".**
 It was open in Acrobat or Reader, which stops Windows from replacing it. Close it and run the macro again: only the portfolios are brought up to date, which is quick.

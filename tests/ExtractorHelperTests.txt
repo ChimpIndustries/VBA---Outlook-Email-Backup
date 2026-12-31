@@ -45,6 +45,15 @@ Public Function T_Crc(ByVal s As String) As String
     T_Crc = Crc32Hex(s)
 End Function
 
+' The same for the HTML of random emails.
+Public Function T_Simple(ByVal html As String) As String
+    T_Simple = SimpleHtmlText(html)
+End Function
+
+Public Function T_Clean(ByVal html As String) As String
+    T_Clean = RemoveRemoteContent(BlankMissingPictures(RemoveLiveParts(html)))
+End Function
+
 '---------------------------------------------------------------- Block 1
 Private Sub T_Block1Names()
     Dim emoji As String, r As String
@@ -155,6 +164,20 @@ Private Sub T_Block2Status()
     T_Eq "msg only", DecideStatus(t), "OriginalOnly"
     t.PdfFile = "x.pdf"
     T_Eq "pdf and msg", DecideStatus(t), "Success"
+    t.TextOnly = True
+    T_Eq "pdf with only the text", DecideStatus(t), "Partial"
+    t.TextOnly = False
+    t.Stuck = "|email|att2|email|att21|"
+    T_Eq "stuck twice", StuckCount(t, "email"), 2
+    T_Eq "stuck once", StuckCount(t, "att2"), 1
+    T_Eq "never stuck", StuckCount(t, "att"), 0
+    t.Stuck = ""
+    T_Eq "never stuck at all", StuckCount(t, "email"), 0
+    T_True "pdf steps", IsPdfStep("email") And IsPdfStep("text") And IsPdfStep("att12")
+    T_True "other steps", Not (IsPdfStep("outlook") Or IsPdfStep("save3") Or IsPdfStep("commit"))
+    T_Eq "step text", StepText("att12"), "a PDF copy was being made of attachment 12"
+    T_Eq "step text save", StepText("save3"), "Outlook was saving attachment 3"
+    T_Eq "step that cannot get stuck", StepText("commit") & StepText("") & StepText("attx"), ""
     t.AttCount = 2
     ClearTransactionAttachments
     mTxnAttFile(1) = "a.docx"
@@ -191,7 +214,7 @@ Private Sub T_Block4Router()
 End Sub
 
 Private Sub T_Block4Html()
-    Dim h As String, r As String
+    Dim h As String, r As String, i As Long
     T_Eq "escape", HtmlEscape("<a href=""x"">&</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;"
     T_True "remote src", HasRemoteSource("<img alt=""x"" src=""https://t.example/p.gif"">")
     T_True "remote single", HasRemoteSource("<IMG SRC='http://t.example/p.gif'>")
@@ -241,6 +264,40 @@ Private Sub T_Block4Html()
 
     T_Eq "unterminated", RemoveTags("a <img src=http://x", "img", True), "a <img src=http://x"
     T_Eq "no tags", RemoveTags("plain", "img", True), "plain"
+    T_Eq "form is not formula", RemoveTags("<form a><formula>1</formula></form>", "form", False), "<formula>1</formula></form>"
+
+    ' nothing live, and no picture that is not there
+    r = RemoveLiveParts("<p>Hi</p><form action=x>Name <input type=text value=""a""><select><option>One</select> " & _
+        "<textarea rows=2>note</textarea><button>Send</button></form><META http-equiv=refresh content=""0;url=http://x"">" & _
+        "<meta name=viewport><object data=x>[film]</object><canvas></canvas><script>s()</script>")
+    T_Eq "live parts", r, "<p>Hi</p>Name  noteSend<meta name=viewport>[film]"
+    T_Eq "select never closed", RemoveLiveParts("a<select><option>b<p>c"), "a<option>b<p>c"
+    T_Eq "script never closed", RemoveElements("a<script>b", "script"), "ab"
+    r = BlankMissingPictures("<p>cid: 5</p><img src=""cid:gone@1"" alt=x><img src=""inline1.png""><td background='cid:bg@1'>" & _
+        "<v:imagedata src=cid:v@1 /><a href=""x"">cid:x</a><i style=""a:url(cid:q@2)"">")
+    T_Eq "missing pictures", r, "<p>cid: 5</p><img src=""inline1.png""><td background=''><v:imagedata src= />" & _
+        "<a href=""x"">cid:x</a><i style=""a:url()"">"
+
+    ' the simple version of an email
+    T_Eq "simple", SimpleHtmlText("<html><head><title>T</title><style>p{x}</style></head><body><p>One</p><p>Two&nbsp;&amp; 3" & _
+         "<br>Four</p><!--[if mso]><p>no</p><![endif]--></body></html>"), _
+         "One<br>" & vbCrLf & "<br>" & vbCrLf & "Two&nbsp;&amp; 3<br>" & vbCrLf & "Four<br>" & vbCrLf
+    T_Eq "simple cells", SimpleHtmlText("<table><tr><td>a</td><td>b</td></tr></table>"), _
+         "a &nbsp;  &nbsp; b &nbsp; <br>" & vbCrLf
+    T_Eq "simple list", SimpleHtmlText("<ul><li>a<li>b</ul>"), "- a<br>" & vbCrLf & "- b<br>" & vbCrLf
+    T_Eq "simple less than", SimpleHtmlText("if a < b then <b>x</b> 1<2"), "if a &lt; b then x 1&lt;2"
+    T_Eq "simple broken", SimpleHtmlText("<title>a <!-- b <p"), "a  b "
+    T_Eq "simple conditional", SimpleHtmlText("<![if !mso]>a<![endif]><!--[if !mso]><!-->b<!--<![endif]-->"), "ab"
+    T_Eq "simple empty", SimpleHtmlText(""), ""
+    T_Eq "simple no text", SimpleHtmlText("<p> </p>"), ""
+    r = String$(40000, "x")
+    For i = 1 To 5                                            ' (LibreOffice's String$ makes 65,535 at most)
+        r = r & r
+    Next
+    r = SimpleHtmlText("<p>" & r)
+    T_Eq "simple too long", Len(r), MAX_SIMPLE_TEXT + Len(TextCutNote())
+    T_Eq "one line", OneLine(" a" & vbCrLf & "Step=x" & vbTab & "b "), "a  Step=x b"
+
     T_Eq "attr plain text", BlockRemoteAttributes("x < y and z > w"), "x < y and z > w"
     T_Eq "header row empty", HeaderRow("Cc", ""), ""
     T_True "header row escapes", InStr(HeaderRow("To", "<x@y>"), "&lt;x@y&gt;") > 0
@@ -261,7 +318,7 @@ End Sub
 
 '---------------------------------------------------------------- Block 6
 Private Sub T_Block6Logging()
-    Dim d As Date, info As MailInfo
+    Dim d As Date, info As MailInfo, i As Long
     T_Eq "formula", IndexText("=SUM(A1)", 500), "'=SUM(A1)"
     T_Eq "plus", IndexText("+1 555", 500), "'+1 555"
     T_Eq "at", IndexText("@home", 500), "'@home"
@@ -307,10 +364,35 @@ Private Sub T_Block6Logging()
     T_Eq "percent done", PercentOf(300, 200), 100
     T_Eq "eta from the average", EtaSeconds(100, 200, 100, 0), 100
     T_Eq "eta from the recent pace", EtaSeconds(100, 200, 100, 4), 25
-    T_Eq "eta not yet", EtaSeconds(5, 200, 10, 0), -1
-    T_Eq "eta line", InStr(EtaLine(100, 200, 100, 0), "50%  -  about 1 min left  -  finish about "), 1
+    T_Eq "eta not after two emails", EtaSeconds(2, 200, 60, 0), -1
+    T_Eq "eta after three", EtaSeconds(3, 63, 30, 0), 600
+    T_Eq "eta not in the first seconds", EtaSeconds(5, 200, 4, 0), -1
+    T_Eq "eta at the end", EtaSeconds(200, 200, 100, 0), -1
+    T_Eq "eta line", InStr(EtaLine(100, 200, 100, 0), "50%  -  about 1 min left for this step (until about "), 1
     T_True "eta line so far", Right$(EtaLine(100, 200, 100, 0), 12) = "1 min so far"
-    T_Eq "eta line waiting", EtaLine(1, 200, 5, 0), "0%  -  working out how long it will take..."
+    T_Eq "eta line waiting", EtaLine(1, 200, 4, 0), "0%  -  the time left shows after the first few"
+    T_Eq "eta line without a total", EtaLine(0, 0, 4, 0), ""
+    T_Eq "eta line without a total, later", EtaLine(0, 0, 130, 0), "2 min so far"
+    T_True "eta days ahead", InStr(EtaLine(100, 100000, 3600, 0), "(until about " & FormatStamp(Now + 41, "yyyy")) > 0
+
+    ' the pace of the last minutes: 60 emails in the first hour, then 30 in five minutes
+    For i = 0 To 60
+        mRateT(i) = Now - (3600 + 300 - i * 60) / 86400
+        mRateN(i) = i
+    Next
+    mRateAt = 61
+    T_True "recent pace", Abs(RecentRate(90) - 35 / 600) < 0.01
+    mRateAt = 0
+    T_Eq "no pace yet", RecentRate(90), 0
+    SampleRate 90
+    SampleRate 95
+    T_Eq "a sample every five seconds", mRateAt, 1
+    mRateT(0) = Now - 50 / 86400
+    T_Eq "not after less than a minute", RecentRate(200), 0
+    mRateT(0) = Now - 100 / 86400
+    T_True "after more than a minute", Abs(RecentRate(190) - 1) < 0.03
+    T_Eq "not when next to nothing was done", RecentRate(92), 0
+    mRateAt = 0
 End Sub
 
 '---------------------------------------------------------------- Block 7
