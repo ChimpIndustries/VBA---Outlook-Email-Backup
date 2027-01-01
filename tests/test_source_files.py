@@ -153,6 +153,16 @@ class SourceFileTests(unittest.TestCase):
                   "    Foo x, y, z\r\n    Foo w, z, 1\r\n    Call Foo(w, y, x)\r\nEnd Sub\r\n")
         self.assertEqual(len(vba_static.byref_mismatches(broken)), 2, vba_static.byref_mismatches(broken))
 
+    def test_no_other_differences(self):
+        for path in (CODE, TEST_CODE):
+            with self.subTest(path=os.path.basename(path)):
+                self.assertEqual(vba_static.other_differences(read_text(path)), [])
+        broken = ("Private mAll As Collection, mCount As Long\r\nPrivate Type Rec\r\n    A As Long\r\nEnd Type\r\n"
+                  "Private Sub Foo(ByVal r As Rec, ByRef q As Rec)\r\n    Dim s As String, v As Variant\r\n"
+                  "    For Each s In mAll\r\n    Next\r\n    For Each v In mAll\r\n        If Len(v) > Len(s) Then s = v\r\n"
+                  "    Next\r\n    s = Space$(8 - Len(mCount))\r\nEnd Sub\r\n")
+        self.assertEqual(len(vba_static.other_differences(broken)), 3, vba_static.other_differences(broken))
+
     def test_no_integer_overflow(self):
         # Found on a real PC: "20 * 3600" stopped the run with "Overflow".
         for path in (CODE, TEST_CODE):
@@ -160,6 +170,24 @@ class SourceFileTests(unittest.TestCase):
                 self.assertEqual(vba_static.integer_overflows(read_text(path)), [])
         code = "x = 20 * 3600\r\ny = 20 * 3600#\r\nz = 20 * 360 + 32000 + 1000\r\nw = 20 * 86400\r\n"
         self.assertEqual(len(vba_static.integer_overflows(code)), 2, vba_static.integer_overflows(code))
+        # Typed names count too: (code, does it overflow?)
+        samples = [("x = n * 2", True), ("x = n * 2&", False), ("x = b(0) * 256 + b(1)", True),
+                   ("x = b(0) * 256& + b(1)", False), ("x = b(0) - b(1)", True), ("x = b(0) - 1", False),
+                   ("x = Hour(Now) * 3600 + Minute(Now) * 60", True), ("x = Hour(Now) * 3600#", False),
+                   ("x = Minute(Now) * 60 + Second(Now)", False), ("x = x * 3600 + b(1)", False),
+                   ("x = r.Small + 1", True), ("x = r.Big + 1", False), ("x = UNTYPED * 10", True),
+                   ("x = TYPED * 10", False), ("x = mCount + 1", True), ("x = Twice(1, b, r) + 1", False),
+                   ("x = Tag() + 1", True), ("If x < 3600 * 10 Then x = 1", True), ("x = (n Mod 100) * 300", False),
+                   ("x = (n Mod 100) * 400", True), ("x = Len(s) * 3600 * 20", False), ("Foo x, -n - 2", True),
+                   ("ReDim b(0 To x * 4 + 3)", False), ("ReDim b(0 To 200 * 200)", True), ("x = &HFF * 129", True)]
+        for line, overflows in samples:
+            code = ("Private Const TYPED As Long = 30000\r\nPrivate Const UNTYPED = 30000\r\n"
+                    "Private mCount As Integer\r\nPrivate Type Rec\r\n    Small As Integer\r\n    Big As Long\r\n"
+                    "End Type\r\nPrivate Function Tag() As Integer\r\nEnd Function\r\n"
+                    "Private Function Twice(ByVal n As Integer, b() As Byte, r As Rec) As Long\r\n"
+                    f"    Dim x As Long, s As String\r\n    {line}\r\nEnd Function\r\n")
+            with self.subTest(line=line):
+                self.assertEqual(len(vba_static.integer_overflows(code)), int(overflows), vba_static.integer_overflows(code))
 
     def test_macros_listed_in_alt_f8(self):
         # The macros a user can run are the Public Subs without arguments: just

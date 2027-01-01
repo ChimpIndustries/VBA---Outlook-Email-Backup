@@ -9,10 +9,14 @@ Basic lets through, so the LibreOffice test run alone would not catch them:
   ("Ambiguous name detected"),
 * the same line label twice in one procedure ("Duplicate label"),
 * a variable of another type passed to a ByRef parameter
-  ("ByRef argument type mismatch");
+  ("ByRef argument type mismatch"),
+* a For Each variable that is not a Variant or an Object, or a parameter of a
+  user-defined type passed ByVal;
 
+for Len of a number, which is its size in memory in VBA, not its digits;
 and for one error at run time that LibreOffice does not have: VBA works out
-"20 * 3600" as an Integer, which ends at 32,767 ("Overflow").
+"20 * 3600" as an Integer, which ends at 32,767 ("Overflow") - and likewise
+any + - * of Integer or Byte variables, array elements and results (Hour, Asc).
 """
 
 import collections
@@ -122,16 +126,218 @@ def problems(text):
 
 
 # --- "Overflow" --------------------------------------------------------------
-# A whole number up to 32,767 is an Integer in VBA, and so is the sum or product
-# of two of them - even where the result goes into a Long or a Double.
+# VBA works out + - * of two Integers (-32,768 to 32,767) as an Integer, and of
+# two Bytes (0 to 255) as a Byte - even where the result goes into a Long or a
+# Double.  A whole number up to 32,767 is an Integer, and so is what Asc, Hour or
+# Year gives.  Each expression is worked out with the smallest and the biggest
+# value its parts can have; one that can leave its type's range is reported,
+# whether or not that value ever comes up.  (With a Long or a Double in it -
+# 3600# instead of 3600 - there is no such limit.)
+
+SMALL = {"byte": (0, 255), "integer": (-32768, 32767), "boolean": (-1, 0)}
+RESULTS = {"asc": (-32768, 32767), "ascw": (-32768, 32767), "ascb": (0, 255), "cint": (-32768, 32767),
+           "cbyte": (0, 255), "year": (100, 9999), "month": (1, 12), "day": (1, 31), "hour": (0, 23),
+           "minute": (0, 59), "second": (0, 59), "weekday": (1, 7), "sgn": (-1, 1), "strcomp": (-1, 1),
+           "freefile": (0, 511)}
+PRECEDENCE = {"imp": 1, "eqv": 1, "xor": 1, "or": 1, "and": 2, "=": 4, "<>": 4, "<": 4, ">": 4, "<=": 4, ">=": 4,
+              "like": 4, "is": 4, "&": 5, "+": 6, "-": 6, "mod": 7, "\\": 8, "*": 9, "/": 9, "^": 11}
+KEYWORDS = set("if then else elseif select case for each in to step do loop while until with set let call redim "
+               "preserve open close get put print on error goto resume exit end next dim static const".split())
+TOKEN_RE = re.compile(r'"[^"]*"|&[Hh][0-9A-Fa-f]+&?|(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?[%&!#@^]?|'
+                      r"[A-Za-z]\w*|<=|>=|<>|:=|\S")
+
+
+class SmallNumbers:
+    """Works out the expressions of one statement.  A value is (kind, lowest,
+    highest) for an Integer or a Byte, and None for anything else."""
+
+    def __init__(self, text, names, report):
+        self.tokens = TOKEN_RE.findall(text)
+        self.i = 0
+        self.names = names
+        self.report = report
+
+    def peek(self):
+        return self.tokens[self.i].lower() if self.i < len(self.tokens) else ""
+
+    def values(self, end=""):
+        """The expressions from here to the end (or to the closing bracket)."""
+        out = []
+        while self.i < len(self.tokens) and self.peek() != end:
+            start = self.i
+            out.append(self.expression(1))
+            if self.i == start or self.peek() == ",":
+                self.i += 1
+        self.i += 1
+        return out
+
+    def expression(self, lowest):
+        start = self.i
+        sign = self.peek()
+        if sign in ("-", "+", "not"):
+            self.i += 1
+            value = self.expression(3 if sign == "not" else 10)
+            if sign == "-" and value:
+                value = ("integer", -value[2], min(-value[1], 32767))
+        else:
+            value = self.operand()
+        while PRECEDENCE.get(self.peek(), 0) >= lowest:
+            op = self.peek()
+            self.i += 1
+            value = self.combine(op, value, self.expression(PRECEDENCE[op] + 1), start)
+        return value
+
+    def operand(self):
+        word = self.peek()
+        if not word or word in KEYWORDS or word in PRECEDENCE or word in ",):;":
+            return None
+        self.i += 1
+        if word == "(":
+            inside = self.values(")")
+            return inside[0] if len(inside) == 1 else None
+        if word.isdigit() and int(word) <= 32767:
+            return ("integer", int(word), int(word))
+        if re.fullmatch(r"&h[0-9a-f]+", word) and int(word[2:], 16) <= 0xFFFF:
+            n = (int(word[2:], 16) + 0x8000) % 0x10000 - 0x8000
+            return ("integer", n, n)
+        if not word[0].isalpha():
+            return None
+        value = self.names.get(word)
+        while self.peek() in ("(", "."):
+            self.i += 1
+            if self.tokens[self.i - 1] == ".":
+                value = self.names.get("." + self.peek())
+                self.i += 1
+            else:
+                inside = self.values(")")
+                if word in ("abs", "int", "fix") and word not in self.names and inside and inside[0]:
+                    kind, low, high = inside[0]
+                    value = (kind, 0, max(abs(low), high)) if word == "abs" else inside[0]
+        return value
+
+    def combine(self, op, a, b, start):
+        if op in ("=", "<>", "<", ">", "<=", ">=", "like", "is"):
+            return ("integer", -1, 0)
+        if not a or not b or op in ("/", "^", "&"):
+            return None
+        kind = "byte" if a[0] == b[0] == "byte" else "integer"
+        biggest = max(abs(a[1]), abs(a[2]))
+        if op == "mod":
+            biggest = min(biggest, max(abs(b[1]), abs(b[2])) - 1)
+        if op in ("mod", "\\"):
+            return (kind, 0 if min(a[1], b[1]) >= 0 else -biggest, biggest)
+        if op not in ("+", "-", "*"):                     # And, Or ...
+            return (kind,) + SMALL[kind]
+        ends = {"+": (a[1] + b[1], a[2] + b[2]), "-": (a[1] - b[2], a[2] - b[1]),
+                "*": [x * y for x in a[1:] for y in b[1:]]}[op]
+        low, high = SMALL[kind]
+        if min(ends) < low or max(ends) > high:
+            self.report(f"{' '.join(self.tokens[start:self.i])} overflows {'a Byte' if kind == 'byte' else 'an Integer'}")
+            return None                                   # (reported once)
+        return (kind, min(ends), max(ends))
+
 
 def integer_overflows(text):
     found = []
-    for n, s in logical_lines(text):
-        for m in re.finditer(r"(?<![\w.#&!%@^])(\d+)\s*([*+])\s*(\d+)(?![\w.#&!@^])", s):
-            a, b = int(m.group(1)), int(m.group(3))
-            if max(a, b) <= 32767 < (a * b if m.group(2) == "*" else a + b):
-                found.append(f"line {n}: {m.group(0)} overflows an Integer")
+
+    def small(types, prefix=""):
+        """name -> its range, for the names declared with a small type"""
+        return {prefix + name: (("byte" if t == "byte" else "integer",) + SMALL[t] if t in SMALL else None)
+                for name, (t, _) in types.items()}
+
+    def check(n, s, names):
+        return SmallNumbers(s, names, lambda what: found.append(f"line {n}: {what}")).values()
+
+    def constants(n, s, names):
+        """Const A As Long = 1, B = 2: checks them, and adds them to the names"""
+        for part in split_top_level(s):
+            m = re.match(r"\s*(\w+)(?:\s+As\s+(\w+))?\s*=\s*(.*)", part, re.I)
+            if m:
+                value = (check(n, m.group(3), names) or [None])[0]
+                kind = (m.group(2) or "").lower()
+                names[m.group(1).lower()] = value if not kind or kind in SMALL else None
+
+    module = {name: ("byte" if name in ("ascb", "cbyte") else "integer",) + r for name, r in RESULTS.items()}
+    lines = [(n, s.strip()) for n, s in logical_lines(text) if s.strip()]
+    procs, body, in_type = [], [], False
+    for n, s in lines:                                    # first every name the whole module knows
+        m = PROC_RE.match(s)
+        if m and not END_RE.match(s):
+            types = {}
+            for part in split_top_level(m.group(3) or ""):
+                pm = PARAM_RE.match(part.strip())
+                if pm:
+                    types[pm.group(4).lower()] = ((pm.group(6) or "Variant").lower(), bool(pm.group(5)))
+            result = re.search(r"(?i)\)\s+As\s+(\w+)\s*$", s)
+            module.update(small({m.group(2).lower(): ((result.group(1) if result else "Variant").lower(), False)}))
+            body = []
+            procs.append((types, body))
+        elif END_RE.match(s):
+            body = None
+        elif procs and body is not None:
+            for part in re.split(r":(?!=)", s):
+                m = re.match(r"(?i)^\s*(?:Dim|Static)\s+(.*)", part)
+                if m:
+                    procs[-1][0].update(declared_types(m.group(1)))
+            body.append((n, s))
+        elif re.match(r"(?i)^(?:(?:Public|Private)\s+)?Type\s+\w+$", s):
+            in_type = True
+        elif re.match(r"(?i)^End\s+Type\b", s):
+            in_type = False
+        elif in_type:
+            module.update(small(declared_types(s), "."))
+        elif re.match(r"(?i)^(?:(?:Public|Private|Global)\s+)?Const\s", s):
+            constants(n, re.sub(r"(?i)^.*?\bConst\s+", "", s), module)
+        elif re.match(r"(?i)^(?:Public|Private|Dim|Global)\s", s):
+            module.update(small(declared_types(s.split(None, 1)[1])))
+        else:
+            check(n, s, module)
+    for types, body in procs:                             # then each procedure, with its own names
+        names = dict(module, **small(types))
+        for n, s in body:
+            for part in re.split(r":(?!=)", s):
+                m = re.match(r"(?i)^\s*Const\s+(.*)", part)
+                if m:
+                    constants(n, m.group(1), names)
+                elif not re.match(r"(?i)^\s*(?:Dim|Static)\s", part):
+                    check(n, part, names)
+    return found
+
+
+# --- "For Each control variable must be Variant or Object", ... --------------
+
+NUMBERS = {"byte", "integer", "long", "longlong", "single", "double", "currency", "date", "boolean"}
+
+
+def other_differences(text):
+    found, module, names, inside = [], {}, {}, False
+    lines = [(n, s.strip()) for n, s in logical_lines(text) if s.strip()]
+    records = {m.group(1).lower() for _, s in lines
+               for m in [re.match(r"(?i)^(?:(?:Public|Private)\s+)?Type\s+(\w+)$", s)] if m}
+    for n, s in lines:
+        m = PROC_RE.match(s)
+        if m and not END_RE.match(s):
+            inside, names = True, dict(module)
+            for part in split_top_level(m.group(3) or ""):
+                pm = PARAM_RE.match(part.strip())
+                if pm:
+                    kind = (pm.group(6) or "Variant").lower()
+                    names[pm.group(4).lower()] = (kind, bool(pm.group(5)))
+                    if kind in records and (pm.group(2) or "").lower().startswith("byval"):
+                        found.append(f"line {n}: {pm.group(4)}, a {pm.group(6)}, is passed ByVal")
+            continue
+        if END_RE.match(s):
+            inside = False
+            continue
+        m = re.match(r"(?i)^(?:Dim|Static|Public|Private|Global)\s+(?!Const\b|Type\b|Enum\b|Declare\b)(.*)", s)
+        if m:
+            (names if inside else module).update(declared_types(m.group(1)))
+        m = re.match(r"(?i)^For\s+Each\s+(\w+)\s", s)
+        if m and names.get(m.group(1).lower(), ("variant",))[0] not in ("variant", "object"):
+            found.append(f"line {n}: the For Each variable {m.group(1)} is neither a Variant nor an Object")
+        for m in re.finditer(r"(?i)\bLenB?\((\w+)\)", s):
+            if names.get(m.group(1).lower(), ("",))[0] in NUMBERS:
+                found.append(f"line {n}: {m.group(0)} is the size of a number in memory")
     return found
 
 
