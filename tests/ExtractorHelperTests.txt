@@ -19,20 +19,12 @@ Private Sub T_True(ByVal label As String, ByVal cond As Boolean)
     T_Eq label, cond, True
 End Sub
 
+' Runs the checks.  (The test puts their calls in here, some at a time: a module
+' in LibreOffice Basic holds only so much text, and the program needs most of it.)
 Public Function T_RunAll() As String
     tFailures = ""
     tChecks = 0
-    T_Block1Names
-    T_Block1Paths
-    T_Block1Stamps
-    T_Block2Status
-    T_Block4Router
-    T_Block4Html
-    T_Block5Validation
-    T_Block6Logging
-    T_Block7Dates
-    T_Block8Portfolios
-    T_Misc
+    'CALLS
     If Len(tFailures) = 0 Then
         T_RunAll = "OK " & tChecks
     Else
@@ -327,8 +319,8 @@ Private Sub T_Block6Logging()
     T_Eq "cut", IndexText(String$(600, "x"), 500), String$(500, "x")
     T_Eq "undo", FromIndexText("'=SUM(A1)"), "=SUM(A1)"
     T_Eq "keep apostrophe", FromIndexText("'tis"), "'tis"
-    T_Eq "header cols", UBound(Split(IndexHeader(), vbTab)) + 1, INDEX_COLUMNS
-    T_Eq "header cols 16", INDEX_COLUMNS, 16
+    T_Eq "header cols", UBound(Split(IndexHeader(), vbTab)) + 1, 16      ' (as in earlier versions: the last column has no heading)
+    T_Eq "header cols 17", INDEX_COLUMNS, 17
     T_True "header ends with id", Right$(IndexHeader(), 9) = vbTab & "Entry ID"
     T_Eq "header pdf column", Split(IndexHeader(), vbTab)(COL_PDF), "PDF File"
     T_Eq "header msg column", Split(IndexHeader(), vbTab)(COL_MSG), "MSG File"
@@ -432,9 +424,9 @@ Private Sub T_Block8Portfolios()
          PortfolioKindOf("Email Archive (your changes, 2019-03-14).pdf") & PortfolioKindOf("Other.pdf"), _
          "112200"                                             ' (PF_PDF = 1, PF_EML = 2, 0 = neither)
     T_Eq "signature", PartSignature(PF_PDF, 3, 7, 1234567, 99), "3/7/1234567/99/" & PORTFOLIO_ATTACHMENTS & "/" & _
-         IIf(PORTFOLIO_FOLDERS, "folders", "flat") & "/v2"
+         IIf(PORTFOLIO_FOLDERS, "folders", "flat") & "/v3"
     T_Eq "eml signature", PartSignature(PF_EML, 3, 7, 1234567, 99), "3/7/1234567/99/eml/" & _
-         IIf(PORTFOLIO_FOLDERS, "folders", "flat") & "/v2"
+         IIf(PORTFOLIO_FOLDERS, "folders", "flat") & "/v3"
     T_Eq "eml beside msg", EmlPathOf("Email Files\Box\Inbox\2019-03-14_091205 - Ann - Hi.msg"), _
          "Email Files\Box\Inbox\2019-03-14_091205 - Ann - Hi.eml"
     T_Eq "eml beside odd name", EmlPathOf("Email Files\x.MSG"), "Email Files\x.eml"
@@ -467,7 +459,7 @@ Private Sub T_Block8Portfolios()
     T_Eq "rows to parts", lineToPart(1) & lineToPart(2) & lineToPart(4) & lineToPart(5) & lineToPart(3), "11234"
     T_Eq "files per part", partFiles(1) & "," & partFiles(2) & "," & partFiles(3) & "," & partFiles(4), _
          (MAX_PORTFOLIO_FILES \ 2 - 1) * 2 & "," & (MAX_PORTFOLIO_FILES \ 2 - 1) & ",1,1"
-    T_Eq "part signature", partSig(1), PartSignature(PF_PDF, 2, (MAX_PORTFOLIO_FILES \ 2 - 1) * 2, 2000, 3)
+    T_Eq "part signature", partSig(1), PartSignature(PF_PDF, 2, (MAX_PORTFOLIO_FILES \ 2 - 1) * 2, 2000, 16809)
     T_Eq "row with no files", lineToPart(6), 0
 
     ' a part is known by its size and time; summer time can move the time by an hour
@@ -529,6 +521,52 @@ Private Sub T_Block8Portfolios()
     a(1) = "FEFF0061" & vbTab & "1": a(2) = "FEFF" & vbTab & "2": a(3) = "FEFF00" & vbTab & "3"
     SortStrings a, 1, 3
     T_Eq "shorter key first", Join(a, ","), "FEFF" & vbTab & "2,FEFF00" & vbTab & "3,FEFF0061" & vbTab & "1"
+End Sub
+
+'---------------------------------------------------------------- emails moved in Outlook
+Private Sub T_Moves()
+    Dim row As String, moved As String, one As String, cols As Variant
+    T_Eq "below top", BelowTop("me@example.com\Inbox\Client A"), "\Inbox\Client A"
+    T_Eq "below top, none", BelowTop("me@example.com"), ""
+    ' the same for an email in Outlook and for its index row, where a text that looks like a formula has a ' in front
+    T_Eq "fingerprint", MoveFingerprint("2019-03-14 09:12:05", "=1+1" & vbTab & "x"), "2019-03-14 09:12:05|=1+1 x"
+    T_Eq "fingerprint of the row", MoveFingerprint("2019-03-14 09:12:05", IndexText("=1+1" & vbTab & "x", 500)), _
+         "2019-03-14 09:12:05|=1+1 x"
+    T_Eq "fingerprint, long", Len(MoveFingerprint("2019-03-14 09:12:05", String$(300, "a"))), 80
+
+    ' Outlook's own key, a space, and the message ID
+    T_Eq "same key", SameEmail("0A1B ", "0A1B <1@x>"), 2
+    T_Eq "same key and message", SameEmail("0A1B <1@x>", "0A1B <1@x>"), 2
+    T_Eq "same key, other message", SameEmail("0A1B <1@x>", "0A1B <2@x>"), 0
+    T_Eq "same message, no key", SameEmail(" <1 @x>", "0A1B <1 @x>"), 1
+    T_Eq "same message, other key", SameEmail("0C1D <1@x>", "0A1B <1@x>"), 1
+    T_Eq "other key, no message ID", SameEmail("0A1B ", "0C1D <1@x>"), 0
+    T_Eq "nothing to compare", SameEmail("0A1B ", " <1@x>") & SameEmail(" ", " ") & SameEmail("", ""), "000"
+
+    ' two emails that change places change a part's signature
+    T_Eq "mixed", MixKey(MixKey(0, 1), 2), 16809
+    T_True "order counts", MixKey(MixKey(0, 268435455), 5) <> MixKey(MixKey(0, 5), 268435455)
+    T_True "stays small", MixKey(2147483646, 536870910) < 2147483647# And MixKey(2147483646, 536870910) >= 0
+
+    row = "2019-03-14 09:12:05" & vbTab & "me\Inbox" & vbTab & vbTab & vbTab & vbTab & vbTab & "Hi" & vbTab & vbTab & "Success" & _
+          vbTab & "Email Files\me\Inbox\a - Hi.pdf" & vbTab & "Email Files\me\Inbox\a - Hi.msg" & vbTab & _
+          "Email Files\me\Inbox\a - Hi [attachments]\1.docx|D:\elsewhere\2.docx" & vbTab & _
+          "Email Files\me\Inbox\a - Hi [attachments]\1.docx.pdf|" & vbTab & vbTab & vbTab & "ID1" & vbTab & "0A1B <1@x>"
+    T_Eq "base", EmailBase(Split(row, vbTab)), "Email Files\me\Inbox\a - Hi"
+    moved = MovedRow(row, "Email Files\me\Inbox\a - Hi", "Email Files\me\Done\a - Hi (2)", "me\Done", "ID2")
+    cols = Split(moved, vbTab)
+    T_Eq "columns", UBound(cols), INDEX_COLUMNS - 1
+    T_Eq "folder", cols(COL_FOLDER), "me\Done"
+    T_Eq "id", cols(COL_ENTRY_ID), "ID2"
+    T_Eq "keys", cols(COL_KEYS), "0A1B <1@x>"
+    T_Eq "msg", cols(COL_MSG), "Email Files\me\Done\a - Hi (2).msg"
+    T_Eq "pdf", cols(COL_PDF), "Email Files\me\Done\a - Hi (2).pdf"
+    T_Eq "attachments", cols(COL_ATT_FILES), "Email Files\me\Done\a - Hi (2) [attachments]\1.docx|D:\elsewhere\2.docx"
+    T_Eq "attachment pdfs", cols(COL_ATT_PDFS), "Email Files\me\Done\a - Hi (2) [attachments]\1.docx.pdf|"
+    T_Eq "the rest stays", cols(COL_DATE) & cols(COL_SUBJECT) & cols(COL_STATUS), "2019-03-14 09:12:05HiSuccess"
+    T_Eq "only a new id", MovedRow(row, "", "", "me\Inbox", "ID9"), Replace(row, "ID1", "ID9")
+    row = Left$(row, InStrRev(row, vbTab) - 1)                ' (archived by an earlier version)
+    T_Eq "an earlier version's row", MovedRow(row, "", "", "me\Inbox", "ID9"), Replace(row, "ID1", "ID9")
 End Sub
 
 '---------------------------------------------------------------- shared helpers

@@ -12,6 +12,7 @@ Run it again whenever you like: it adds only what is new and brings both portfol
 
 - **Your mailbox is never changed.** The macro only reads from Outlook and writes copies to disk. [Details below.](#your-mailbox-stays-untouched)
 - **Your folders are kept.** Every Outlook folder and custom subfolder appears under the same name, in `Email Files` and inside the portfolio.
+- **Tidy up Outlook whenever you like.** Emails you move to other folders, and folders you rename, move in the backup too at the next run. [Details below.](#moving-emails-in-outlook)
 - **One bad email can't stop it.** Each step is noted on disk before it starts, so if Word or Outlook gets stuck on an email, the program goes around it. [Details below.](#if-it-gets-stuck)
 - **Made for Microsoft environments.** It uses only Microsoft's own components and no Win32 API calls, scripts or command lines, so it runs on managed Microsoft 365 PCs. [Details below.](#microsoft-environment)
 - **Nothing to download or install.** The whole program is text that you copy from this page and paste into Outlook's own VBA editor: no download, no installer, no add-in, no admin rights, and no `.bas` file for an email filter to strip. [How, step by step.](#copy-and-paste-nothing-to-download)
@@ -176,6 +177,8 @@ Folder names are kept exactly, with two exceptions:
 
 Emails seen through a **search folder** are archived under the folder they are really in.
 
+If you later move emails to other folders in Outlook, or rename a folder, the backup follows: see [Moving emails in Outlook](#moving-emails-in-outlook).
+
 ### Speed
 
 The macro is built to run as fast and smoothly as Outlook allows:
@@ -267,7 +270,7 @@ The macro is plain VBA that you copy and paste. There is no file to download or 
 
 To check the paste, choose *Debug > Compile Project* in the VBA editor. Nothing should happen. If an error is shown, see the [FAQ](#faq).
 
-**Updating to a new version:** open the same module, press Ctrl+A, paste the new code over it and save. Note your settings first if you changed any. Your backup stays as it is: run the macro and choose *Update as last time*.
+**Updating to a new version:** open the same module, press Ctrl+A, paste the new code over it and save. Note your settings first if you changed any. Your backup stays as it is: run the macro and choose *Update as last time*. (A new version may write both portfolios again once, so that first run can take a little longer.)
 
 **Coming from an earlier version** (a backup with the folders `Archive` and `Adobe Portfolios` and the file `EmailLog.xlsx`): that layout is different, so the macro asks you to choose a **new, empty backup folder**. The old backup is left exactly as it is; delete it once the new one is complete.
 
@@ -295,7 +298,7 @@ A small window of its own opens while a run is going (it is a Word window, becau
 
 The five steps:
 
-1. **Look for new emails.** Outlook is brought up to date, then every folder is compared with the backup, without opening an email. From here on the program knows how much there is to do.
+1. **Look for new emails.** Outlook is brought up to date, then every folder is compared with the backup, without opening an email. Emails you moved in Outlook since the last run are moved in the backup. From here on the program knows how much there is to do.
 2. **Archive the new emails.** This is the long one.
 3. **Update `Email Archive.pdf`.**
 4. **Make the `.eml` copies.**
@@ -338,12 +341,26 @@ The message at the end of a run counts the emails: *Emails in the folders you ch
 
 **Is everything up to date before the backup starts?** Yes: each run starts with Outlook's *Send/Receive* and waits until no folder changes any more (3 minutes at most). If Outlook is offline, the program says so first.
 
+### Moving emails in Outlook
+
+You can reorganise Outlook after a backup. The next run finds the emails that are in another folder now and moves them in the backup as well: their files go to the folder of that name in `Email Files`, and both portfolios show them there. Each email stays in the backup once, and none is archived or converted again. This works for emails you move one by one or by the hundreds, and for folders you rename or move as a whole. The message at the end says how many moved, and `Logs\Events.log` has a line for each: *Moved, as in Outlook, from … to …*.
+
+- **Back up the whole mailbox:** choose its name at the top of the folder list, and *Yes* to the folders inside it. A run only sees the folders you chose. An email you moved out of them stays where it was in the backup until a run looks into its new folder.
+- **Emails you delete stay in the backup**, in the folder they were in. Emptying *Deleted Items* changes nothing either.
+- **A copy is an email of its own.** If you copy an email to another folder, both are archived.
+- **Moving to another mailbox, an Online Archive or a data file (`.pst`)** works too, as long as the old one is still open in Outlook. If it is closed, the macro cannot tell a moved email from a copy, so it archives the email again: better twice in the backup than not at all.
+- **Close the files you have open** from the backup before a run. An email whose files are open in another program stays where it is until the next run.
+- The text inside an email's PDF and `.eml` still names the Outlook folder it was archived from. They are not rewritten.
+- Earlier versions of this macro archived a moved email a second time. Those second copies stay.
+
+`FOLLOW_MOVED_EMAILS = False` turns this off: an email then stays in the folder it was archived from.
+
 ### What deleting does
 
 | Where you delete | Effect |
 |---|---|
 | In Outlook | Nothing happens to the backup. |
-| An email's files in `Email Files` (its `.msg`, `.eml`, `.pdf` and `[attachments]` folder) | It is taken out of the portfolios by the next run and is not archived again. Moving them elsewhere counts as deleting them. |
+| An email's files in `Email Files` (its `.msg`, `.eml`, `.pdf` and `[attachments]` folder) | It is taken out of the portfolios by the next run and is not archived again. Moving the files yourself, in Windows, counts as deleting them: move the email in Outlook instead, and [the next run moves its files](#moving-emails-in-outlook). |
 | Inside a portfolio (Acrobat Standard/Pro) | Only that portfolio file changes. When new emails have to go into it, your version is kept as `… (your changes, <date>).pdf` and a new one is made. |
 | `_System\Staging\_Failed`, `Logs`, `… (your changes, <date>).pdf` | Safe at any time when no run is going. |
 
@@ -358,6 +375,7 @@ All settings are near the top of the code (Block 1), as `Private Const` lines. O
 | `ONLY_OLDER_THAN_DAYS` / `ONLY_NEWER_THAN_DAYS` | `0` / `0` | Email age limits (0 = off) |
 | `CHECK_FOR_NEW_MAIL_FIRST` | `True` | Start each run with Outlook's *Send/Receive* and wait until no new mail comes in |
 | `SKIP_JUNK_AND_SYSTEM_FOLDERS` / `SKIP_FOLDER_NAMES` | `True` / `""` | Folders to leave out, e.g. `"Newsletters\|Deleted Items"` |
+| `FOLLOW_MOVED_EMAILS` | `True` | An email you move to another folder in Outlook moves in the backup too (see [Moving emails in Outlook](#moving-emails-in-outlook)) |
 | `SKIP_INLINE_IMAGES` | `True` | Leave out logos and signature pictures that are part of the text. They still show in the PDF. |
 | `CONVERT_ATTACHMENTS` / `MAX_CONVERT_MB` | `True` / `50` | Make searchable PDF copies of attachments, up to this size |
 | `MAX_TEXT_CONVERT_MB` / `MAX_EXCEL_PAGES` | `2` / `1000` | Longer text and HTML files, and workbooks that would fill more pages, are kept as originals only |
@@ -450,11 +468,12 @@ No harm done. Run the export again and it carries on.
 - Outlook is busy while a run is going, because emails are processed one at a time.
 - It runs only on Windows with classic Outlook: the new Outlook, Outlook on the web and Mac Outlook have no VBA.
 - An email archived as OriginalOnly (for example, in a run without Word) is made again, with its PDF, by the next run that has Word, once. If that fails too, its row in the index says *2nd attempt* and it is left as it is.
-- Outlook gives an email a new ID when it is moved to another folder (or to the Online Archive). An email moved after it was archived is therefore archived again, under its new folder; the copy under the old folder stays.
+- A moved email often has a new ID in Outlook. It is recognised by its date and subject, and then by Outlook's own key or its message ID, which the backup notes for each email. An email that has neither of the two, or whose subject you also changed, is archived again as a new email after a move. So is one that an earlier version of this macro archived, if its `.msg` copy is gone or does not open.
+- If the path of a moved email's files would be too long for Windows in its new folder, the files stay where they are in `Email Files`. The portfolios still show the email in its new folder.
 - Only one run at a time can use a backup folder. A second one, on this PC or another, is told to wait, so a shared backup is never written by two runs at once.
 - Very large Excel sheets give long PDFs. `MAX_CONVERT_MB` limits this.
 - A file bigger than about 1.8 GB cannot go into a portfolio; it stays in `Email Files`, and the log says so.
-- The portfolio names use the date part of the email's time on this PC, and *Sent* / *Received* as described [above](#the-portfolios). The addresses and *Sent Items* folders that make an email *Sent* are remembered in `_System\SentHints.txt`, so an email stays *Sent* after its account or data file is removed from Outlook. An email sent from an address that was never set up in this Outlook, and kept outside *Sent Items*, is named *Received*; so is a draft.
+- The portfolio names use the date part of the email's time on this PC, and *Sent* / *Received* as described [above](#the-portfolios). The addresses and *Sent Items* folders that make an email *Sent* are remembered in `_System\SentHints.txt`, so an email stays *Sent* after its account or data file is removed from Outlook, or after you move it to another folder. An email sent from an address that was never set up in this Outlook, and kept outside *Sent Items*, is named *Received*; so is a draft.
 - Encrypted and rights-protected emails get no `.eml` copy. Their `.msg` copy keeps them.
 - The files in `Email Files` keep their exact time-stamp names (`2019-03-14_091205 - Sender - Subject`); the `YYYY.MM.DD Received - Subject` names are those inside the portfolios.
 
@@ -463,7 +482,7 @@ No harm done. Run the export again and it carries on.
 `tests/` runs the real VBA, without Outlook, in LibreOffice Basic's VBA-compatibility mode. This is a development aid only: the macro itself runs in Microsoft Outlook.
 
 - **`test_portfolio.py`** checks that portfolios built by the PDF Portfolio writer (Block 8b) read correctly in qpdf, pypdf, poppler and PyMuPDF: every file byte for byte, the columns, the sorted name tree, and the folders (IDs, parents, siblings, and the `<ID>` in front of each file's name).
-- **`test_end_to_end.py`** runs the whole macro, run after run, against stand-ins for Outlook (a mailbox with several folders and two stores), Word and the Windows components (`fake_outlook.py`, `EndToEndHarness.txt`), with a file system on a real folder. After every run it checks the whole backup from scratch: each email in the index exactly once, its `.msg` byte for byte, its attachments, its PDF and its `.eml` (opened with Python's email package); nothing extra in `Email Files`; nothing left in staging; both portfolios holding exactly the right files with the right names; and the mailbox untouched. It then tries the hard cases: crashes at many points of a run (the folder is copied exactly as a crash leaves it, and the next run must repair it), stopping half-way, a portfolio open in Acrobat, attachments that cannot be saved, conversions that fail, `.eml` copies that cannot be made, mail added and files deleted between runs, a backup from an older version, a second mailbox, multi-part portfolios, folders whose quick table cannot be read, encrypted mail, an email that makes Outlook stop, and the setup check. By default it crashes the run at about 40 chosen points; `E2E_CRASH_POINTS=200` tries more, and `E2E_CRASH_POINTS=all` crashes it at every one of its file operations (`all:1/3` … `all:3/3` split that into parts that can run side by side).
+- **`test_end_to_end.py`** runs the whole macro, run after run, against stand-ins for Outlook (a mailbox with several folders and two stores), Word and the Windows components (`fake_outlook.py`, `EndToEndHarness.txt`), with a file system on a real folder. After every run it checks the whole backup from scratch: each email in the index exactly once and under the Outlook folder it is in now, its `.msg` byte for byte, its attachments, its PDF and its `.eml` (opened with Python's email package); nothing extra in `Email Files`; nothing left in staging; both portfolios holding exactly the right files with the right names; and the mailbox untouched. It then tries the hard cases: crashes at many points of a run (the folder is copied exactly as a crash leaves it, and the next run must repair it), stopping half-way, a portfolio open in Acrobat, attachments that cannot be saved, conversions that fail, `.eml` copies that cannot be made, mail added and files deleted between runs, emails and folders moved in Outlook between runs (keeping their IDs or getting new ones, copies, different emails that look the same, name clashes, files that are open elsewhere), a backup from an older version, a second mailbox, multi-part portfolios, folders whose quick table cannot be read, encrypted mail, an email that makes Outlook stop, and the setup check. By default it crashes the runs at about 70 chosen points; `E2E_CRASH_POINTS=200` tries more, and `E2E_CRASH_POINTS=all` crashes them at every one of their file operations (`all:1/3` … `all:3/3` split that into parts that can run side by side).
 - **`test_eml.py`** checks the `.eml` writer against Python's email package with hundreds of random inputs: UTF-8 and base64 byte for byte, headers in any language, file names, dates with time zones, and whole emails with attachments and pictures.
 - **`test_extractor_helpers.py`** loads all of `OutlookEmailExtractor-VBA.txt`, which proves it compiles, and runs 200+ checks of each block's Outlook-independent logic. That includes folder mirroring, path limits, CRC-32 against zlib, status rules, the conversion router, remote-content stripping, PDF checks, the event-log lines, the progress estimate, how the portfolio is split into parts, and the portfolio's names and folders.
 - **`test_source_files.py`** checks that the code pastes cleanly and stays safe:

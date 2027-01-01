@@ -18,6 +18,7 @@ then runs the program again on that copy.
 import base64
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -75,12 +76,17 @@ class World:
         #                                        4 = Word got stuck on it and was ended)
         self.fail_save_attachment = set()      # attachment names that cannot be saved
         self.fail_open_shared = set()          # .msg subjects that cannot be opened for the .eml
-        self.locked = set()                    # lower-case real paths that cannot be replaced or deleted
+        self.locked = set()                    # lower-case real paths that cannot be moved, replaced or deleted
+        self.fail_move = None                  # (from, to) -> True: this file move fails
+        self.fail_delete = None                # path -> True: this file cannot be deleted
+        self.unreadable = set()                # names of files that cannot be read
         self.opened = []                       # what Shell.Application was asked to open
         self.table_mode = "works"              # None: no tables; "raise", "garbage": tables that cannot be used
         self.short_ids = False                 # True: tables give another EntryID than the email itself has
+        self.list_dates_off = 0                # tables give dates that are this many seconds off
         self.on_open = None                    # called with (world, EntryID) before an email is opened by its ID
         self.fail_open_item = set()            # EntryIDs that cannot be opened ("*" = none can)
+        self.no_parent = set()                 # EntryIDs of emails that do not tell their folder
         self.on_sync = None                    # called when Outlook is asked to send and receive
         self.sync_calls = 0
         self.offline = False
@@ -434,6 +440,8 @@ class FakeFso(Fake):
         if not os.path.isdir(os.path.dirname(rd)):
             raise RuntimeError("Path not found")
         self.world.check_unlocked(rs)
+        if self.world.fail_move and self.world.fail_move(str(src), str(dst)):
+            raise RuntimeError("Permission denied")
         os.rename(rs, rd)
 
     def _matches(self, spec, want_dir):
@@ -456,6 +464,8 @@ class FakeFso(Fake):
             raise RuntimeError("File not found")
         for rp in found:
             self.world.check_unlocked(rp)
+        if self.world.fail_delete and self.world.fail_delete(str(spec)):
+            raise RuntimeError("Permission denied")
         for rp in found:
             os.remove(rp)
 
@@ -514,6 +524,8 @@ class FakeFso(Fake):
             self.world.alive()
             if not os.path.isfile(rp):
                 raise RuntimeError("File not found")
+            if os.path.basename(rp) in self.world.unreadable:
+                raise RuntimeError("Permission denied")
             return TextStream(self.world, rp, "r", int(fmt) == -1)
         self.world.op("OpenTextFile(%d) %s" % (iomode, p))
         if not os.path.isfile(rp):
@@ -886,6 +898,7 @@ PR_INTERNET_MESSAGE_ID = PR + "0x1035001F"
 PR_IN_REPLY_TO_ID = PR + "0x1042001F"
 PR_INTERNET_REFERENCES = PR + "0x1039001F"
 PR_SMTP_ADDRESS = PR + "0x39FE001F"
+PR_SEARCH_KEY = PR + "0x300B0102"
 
 
 class Mailbox:
@@ -894,6 +907,7 @@ class Mailbox:
     def __init__(self, accounts=("me@example.com",), utc_offset_minutes=60):
         self.accounts = list(accounts)
         self.stores = []                       # FolderData trees, one per store
+        self.old_ids = {}                      # the EntryID an email had before it moved -> the one it has now
         self.offset = utc_offset_minutes
 
     def add_store(self, name, store_id):
@@ -906,6 +920,26 @@ class Mailbox:
             for f in root.walk():
                 for it in f.items:
                     yield f, it
+
+    def move(self, entry_id, target, new_id=None, old_id_opens=False):
+        """Moves an email to another folder.  In a data file it keeps its EntryID; in an
+        Exchange or Microsoft 365 mailbox it gets a new one (new_id).  old_id_opens: Outlook
+        still finds it by the ID it had."""
+        source, it = next((f, it) for f, it in self.all_items() if it["EntryID"] == entry_id)
+        source.items.remove(it)
+        target.items.append(it)
+        if new_id:
+            it["EntryID"] = new_id
+            if old_id_opens:
+                self.old_ids[entry_id] = new_id
+        return it
+
+    def copy(self, entry_id, target, new_id):
+        """Copies an email: the copy has the same search key and message ID."""
+        it = json.loads(json.dumps(next(it for _, it in self.all_items() if it["EntryID"] == entry_id)))
+        it["EntryID"] = new_id
+        target.items.append(it)
+        return it
 
 
 class FolderData:
@@ -971,6 +1005,7 @@ def email_data(entry_id, subject, sender=("Ann Sender", "ann@example.com"), to=(
         "CreationTime": (received or sent or dt.datetime(2019, 1, 1)).isoformat(),
         "Body": body, "HTMLBody": html or "", "BodyFormat": body_format, "Importance": importance,
         "Categories": categories, "MessageID": message_id or "<%s@mail.example.com>" % entry_id,
+        "SearchKey": hashlib.sha1(entry_id.encode("utf-8")).hexdigest()[:32],
         "MessageClass": message_class or "IPM.Note",
         "Attachments": [{"FileName": a[0], "Data": base64.b64encode(a[1]).decode("ascii"),
                          "Type": a[2] if len(a) > 2 else 1, "ContentId": a[3] if len(a) > 3 else ""}
@@ -979,7 +1014,9 @@ def email_data(entry_id, subject, sender=("Ann Sender", "ann@example.com"), to=(
 
 
 def msg_bytes(data):
-    """What SaveAs(..., olMSGUnicode) writes for an email: its exact copy."""
+    """What SaveAs(..., olMSGUnicode) writes for an email: its exact copy.  (An EntryID
+    belongs to a mailbox, so a .msg file has none.)"""
+    data = {k: v for k, v in data.items() if k != "EntryID"}
     return ("FAKE-MSG\r\n" + json.dumps(data, sort_keys=True, ensure_ascii=True, indent=1)).encode("ascii")
 
 
@@ -1023,7 +1060,8 @@ class FakeSession(Fake):
     def item(self, folder_data, data):
         key = data["EntryID"]
         if key not in self.item_objs:
-            self.item_objs[key] = FakeItem(self.world, data, parent=self.folder(folder_data))
+            self.item_objs[key] = FakeItem(self.world, data, parent=None)
+        self.item_objs[key].parent = self.folder(folder_data)     # (it may have been moved since)
         return self.item_objs[key]
 
     def default_folder(self, root, n):
@@ -1043,8 +1081,12 @@ class FakeSession(Fake):
     def m_GetDefaultFolder(self, n):
         return self.default_folder(self.mb.stores[0], n)
 
+    def open_stores(self, sid):
+        """The mailbox or data file with this StoreID, if it is open in Outlook; the default one if none is given."""
+        return [r for r in self.mb.stores if not getattr(r, "removed", False) and r.store_id == (sid or self.mb.stores[0].store_id)]
+
     def m_GetFolderFromID(self, eid, sid=""):
-        for root in self.mb.stores:
+        for root in self.open_stores(sid):
             for f in list(root.walk()) + root.searches:
                 if f.entry_id == eid:
                     return self.folder(f)
@@ -1056,9 +1098,12 @@ class FakeSession(Fake):
             self.world.on_open(self.world, eid)
         if eid in self.world.fail_open_item or "*" in self.world.fail_open_item:
             raise RuntimeError("The operation failed.")
-        for f, it in self.mb.all_items():
-            if it["EntryID"] == eid:
-                return self.item(f, it)
+        eid = self.mb.old_ids.get(eid, eid)
+        for root in self.open_stores(sid):
+            for f in root.walk():
+                for it in f.items:
+                    if it["EntryID"] == eid:
+                        return self.item(f, it)
         raise RuntimeError("The operation failed. An object could not be found.")
 
     def m_OpenSharedItem(self, path):
@@ -1196,8 +1241,12 @@ class FolderTable(Fake):
             return ("SHORT-" if self.world.short_ids else "") + it["EntryID"]
         if name == PR_MESSAGE_FLAGS:
             return 5 if it.get("Submitted") else 1
+        if name == "Subject":
+            return it["Subject"][:255] or None
         when = it[name]                          # ReceivedTime, SentOn, CreationTime
-        return ole_date(dt.datetime.fromisoformat(when)) if when else None
+        if not when:
+            return None
+        return ole_date(dt.datetime.fromisoformat(when) + dt.timedelta(seconds=self.world.list_dates_off))
 
     def m_GetArray(self, count):
         batch = self.items[self.pos:self.pos + int(count)]
@@ -1261,7 +1310,7 @@ class PropertyAccessor(Fake):
         self.offset = offset_minutes
 
     def m_GetProperty(self, tag):
-        if tag in self.props and self.props[tag] not in (None, ""):
+        if tag in self.props and self.props[tag] not in (None, "", ()):
             return self.props[tag]
         raise RuntimeError("The property \"%s\" is unknown or cannot be found." % tag)
 
@@ -1349,7 +1398,7 @@ class FakeItem(Fake):
         return False
 
     def p_DownloadState(self):
-        return 0 if self.d["EntryID"] in self.world.header_only else 1
+        return 0 if self.d.get("EntryID") in self.world.header_only else 1
 
     def p_Attachments(self):
         return Coll(self.world, [FakeAttachment(self.world, a, i + 1) for i, a in enumerate(self.d["Attachments"])],
@@ -1361,10 +1410,13 @@ class FakeItem(Fake):
     def p_PropertyAccessor(self):
         return PropertyAccessor(self.world, {PR_SENDER_SMTP: self.d["SenderEmailAddress"],
                                              PR_INTERNET_MESSAGE_ID: self.d["MessageID"],
+                                             PR_SEARCH_KEY: tuple(bytes.fromhex(self.d.get("SearchKey", ""))),
                                              PR_NATIVE_BODY_INFO: {1: 1, 2: 3, 3: 2}[self.d["BodyFormat"]],
                                              PR_MESSAGE_FLAGS: 1}, self.world.mailbox.offset)
 
     def p_Parent(self):
+        if self.d.get("EntryID") in self.world.no_parent:
+            raise RuntimeError("The operation failed.")
         return self.parent
 
     def m_SaveAs(self, path, fmt=9):

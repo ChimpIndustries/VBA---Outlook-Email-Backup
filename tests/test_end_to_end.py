@@ -3,7 +3,8 @@ in LibreOffice Basic against the stand-ins of fake_outlook.py - a fake
 mailbox with several folders and stores, fake Word, and a file system on a
 real folder.  After every run the backup folder is checked from scratch:
 
-* every email that should be archived is in the index exactly once, with
+* every email that should be archived is in the index exactly once, under the
+  Outlook folder it is in now, with
   its exact .msg copy, its .eml copy, its PDF and its attachments, byte for
   byte, and nothing in Email Files that the index does not know about;
 * both portfolios hold exactly the right files, named
@@ -17,8 +18,8 @@ Then the hard cases: crashes at many points of a run (the backup folder is
 copied exactly as a crash leaves it, and the next run must repair it),
 stopping half-way, files locked by another program, attachments that cannot
 be saved, conversions that fail, .eml copies that cannot be made, emails
-added between runs, files deleted by hand, and a backup made by an older
-version (no .eml copies yet).
+added between runs, files deleted by hand, emails moved to other folders in
+Outlook, and a backup made by an older version (no .eml copies yet).
 
     python3 -m unittest discover -s tests -v      (from OutlookEmailExtractor/)
     E2E_CRASH_POINTS=200 python3 -m unittest ...  (more crash points; "all" crashes at every
@@ -26,6 +27,7 @@ version (no .eml copies yet).
                                                    "8:1/4" ... run them in parts)
 """
 
+import copy
 import datetime as dt
 import email
 import email.policy
@@ -33,6 +35,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import unicodedata
 import unittest
 
@@ -46,7 +49,7 @@ CODE = os.path.join(HERE, "..", "OutlookEmailExtractor-VBA.txt")
 TEST_CODE = os.path.join(HERE, "..", "OutlookEmailExtractor-TEST-last-month.txt")
 
 COLS = ["Date", "Folder", "From", "FromAddr", "To", "Cc", "Subject", "AttNames", "Status", "Pdf", "Msg",
-        "AttFiles", "AttPdfs", "Problems", "Exported", "EntryID"]
+        "AttFiles", "AttPdfs", "Problems", "Exported", "EntryID", "Keys"]
 
 
 def program_source(path=CODE):
@@ -77,7 +80,7 @@ def read_index(root):
     rows = []
     for line in lines[1:-1]:
         cols = line.split("\t")
-        assert len(cols) == len(COLS), line
+        assert len(cols) in (len(COLS) - 1, len(COLS)), line      # (rows of earlier versions have no keys)
         rows.append({k: from_index_text(v) for k, v in zip(COLS, cols)})
     return rows
 
@@ -150,6 +153,8 @@ class Run:
 
 
 class EndToEnd(unittest.TestCase):
+    first_backup = None                           # a folder with the backup of make_mailbox (see backed_up_mailbox)
+
     @classmethod
     def setUpClass(cls):
         cls.lo = LibreOfficeBasic().__enter__()
@@ -158,8 +163,12 @@ class EndToEnd(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.lo.__exit__(None, None, None)
+        if cls.first_backup:
+            shutil.rmtree(cls.first_backup, ignore_errors=True)
+            cls.first_backup = None
 
     def setUp(self):
+        self.still_sent = set()                   # emails that must stay "Sent" although they left Sent Items
         self.base = tempfile.mkdtemp(prefix="e2e_")
         self.root = self.base + "/Backup"
         os.mkdir(self.root)
@@ -263,23 +272,32 @@ class EndToEnd(unittest.TestCase):
 
     # ------------------------------------------------------------------ the checks
     def check_backup(self, mb, expected_ids, no_eml=(), deleted=(), failed_atts=(), statuses=None,
-                     eml_failed_atts=()):
+                     eml_failed_atts=(), folders=None, gone=None, files_elsewhere=()):
         """The whole backup folder, from scratch.  no_eml: emails without an
         .eml copy; deleted: emails whose files were deleted by hand;
-        failed_atts: attachment names that could not be saved."""
+        failed_atts: attachment names that could not be saved; folders: where
+        an email is in the backup, if not where it is in Outlook; gone:
+        archived emails that are not in Outlook any more, EntryID -> (folder, email);
+        files_elsewhere: emails whose files are not in the folder the index names."""
         root = self.root
         rows = read_index(root)
         ids = [r["EntryID"] for r in rows]
         self.assertEqual(len(ids), len(set(ids)), "an email is in the index twice")
+        self.assertEqual(len({r["Msg"].lower() for r in rows}), len(rows), "two emails have one file")
         items = {it["EntryID"]: (f, it) for f, it in mb.all_items()}
+        items.update(gone or {})
         self.assertEqual(set(ids), set(expected_ids))
         full = lambda rel: os.path.join(root, rel.replace("\\", "/"))
 
         referenced = set()
+        on_disk_as = {}                                       # an Outlook folder -> its folder in Email Files
         for r in rows:
             f, it = items[r["EntryID"]]
+            self.assertEqual(r["Folder"], (folders or {}).get(r["EntryID"], self.path_of(f)), "the folder of " + r["EntryID"])
             if statuses and r["EntryID"] in statuses:
                 self.assertEqual(r["Status"], statuses[r["EntryID"]], r)
+            if "Keys" in r:
+                self.assertEqual(r["Keys"], it["SearchKey"].upper() + " " + it["MessageID"].lower(), "what tells it from others")
             if r["EntryID"] in deleted:
                 continue
             msg = r["Msg"]
@@ -287,6 +305,9 @@ class EndToEnd(unittest.TestCase):
             with open(full(msg), "rb") as fh:
                 self.assertEqual(fh.read(), fo.msg_bytes(it), "the .msg is the exact Outlook copy")
             referenced.add(msg.lower())
+            if r["EntryID"] not in files_elsewhere:
+                here = msg.rsplit("\\", 1)[0]
+                self.assertEqual(on_disk_as.setdefault(r["Folder"], here), here, "one folder's emails are in two places")
             if r["Pdf"]:
                 self.assertTrue(os.path.isfile(full(r["Pdf"])), r["Pdf"])
                 referenced.add(r["Pdf"].lower())
@@ -308,6 +329,7 @@ class EndToEnd(unittest.TestCase):
             else:
                 self.check_eml(full(eml_rel), it, eml_failed_atts)
                 referenced.add(eml_rel.lower())
+        self.assertEqual(len(set(on_disk_as.values())), len(on_disk_as), "two Outlook folders in one")
         # nothing in Email Files that the index does not know about
         on_disk = set()
         for d, _, names in os.walk(os.path.join(root, "Email Files")):
@@ -322,7 +344,7 @@ class EndToEnd(unittest.TestCase):
         for d, dirs, names in os.walk(root):
             for n in names + dirs:
                 self.assertFalse(n.endswith((".em_", ".replaced", ".new", ".old")) or n == "Portfolio being written"
-                                 or n == "RUNNING.lock", os.path.join(d, n))
+                                 or n in ("RUNNING.lock", "MovesInProgress.txt", "EmlInProgress.txt"), os.path.join(d, n))
         live = [r for r in rows if r["EntryID"] not in deleted]
         self.check_portfolios(live, items, [r for r in live if r["EntryID"] not in no_eml])
         return rows
@@ -342,7 +364,7 @@ class EndToEnd(unittest.TestCase):
         else:                                    # only an internal Exchange address: "Name": ;
             self.assertEqual(sender.addresses, ())
             self.assertEqual(sender.groups[0].display_name, it["SenderName"])
-        self.assertEqual(msg["Message-ID"], it["MessageID"])
+        self.assertEqual(msg["Message-ID"] or "", it["MessageID"])
         to = msg["To"]
         self.assertEqual(sorted([a.addr_spec for a in to.addresses] + [g.display_name for g in to.groups if g.display_name]),
                          sorted(smtp(r[1]) or r[0] for r in it["Recipients"] if r[2] == 1))
@@ -358,6 +380,11 @@ class EndToEnd(unittest.TestCase):
         body = msg.get_body(("plain",))
         self.assertEqual(body.get_content(), it["Body"])
 
+    @staticmethod
+    def path_of(folder):
+        """An Outlook folder as the index names it: mailbox\\folder\\subfolder."""
+        return "\\".join(clean_file_name(name, 80) for name in folder.path()[2:].split("\\"))
+
     def entry_name(self, r, items):
         f, it = items[r["EntryID"]]
         day = r["Date"][:10].replace("-", ".")
@@ -367,7 +394,7 @@ class EndToEnd(unittest.TestCase):
     def direction(self, f, it):
         sent_folder = any(x.kind == "sent" for x in self._ancestors(f))
         own = it["SenderEmailAddress"].lower() in [a.lower() for a in self.mailbox_accounts]
-        return "Sent" if sent_folder or own else "Received"
+        return "Sent" if sent_folder or own or it["EntryID"] in self.still_sent else "Received"
 
     @staticmethod
     def _ancestors(f):
@@ -672,7 +699,7 @@ class EndToEnd(unittest.TestCase):
         self.first_ok(result)
         self.assertFalse(world.dead)
         self.check_backup(mb, self.all_ids(mb), no_eml={"E04"})
-        self.assertEqual(self.problems().count("Outlook stopped while it was making the .eml copy"), 2)
+        self.assertEqual(self.problems().count("Outlook stopped while it had the archived copy of an email open"), 2)
 
     def test_sent_stays_sent_after_its_data_file_is_removed(self):
         mb = self.make_mailbox()
@@ -710,17 +737,31 @@ class EndToEnd(unittest.TestCase):
         self.check_backup(mb, self.all_ids(mb))
 
     # ------------------------------------------------------------------ a program that gets stuck
-    def cut_short(self, mb, when):
+    def cut_short(self, mb, when, setup=None):
         """A run that never gets past the first file operation `when` is true for,
         so the user ends Outlook: what is on disk then is what the next run finds."""
         snap = self.base + "_snap"
 
-        def setup(w):
+        def prepare(w):
             w.crash_when = when
-        result, world = self.run_export(mb, setup=setup, snapshot=snap)
+            if setup:
+                setup(w)
+        result, world = self.run_export(mb, setup=prepare, snapshot=snap)
         self.assertTrue(world.dead, "the run was to be cut short")
         shutil.rmtree(self.base)
         shutil.move(snap, self.base)
+
+    def older_index(self):
+        """Makes the index one of an earlier version of the macro: without the emails' own keys."""
+        path = os.path.join(self.root, "_System", "EmailIndex.tsv")
+        lines = read_file(path)[2:].decode("utf-16-le").split("\r\n")
+        with open(path, "wb") as fh:
+            fh.write(b"\xff\xfe" + "\r\n".join("\t".join(l.split("\t")[:16]) for l in lines).encode("utf-16-le"))
+
+    def delete_files_of(self, eid):
+        r = self.row(eid)
+        for rel in (r["Msg"], r["Pdf"], r["Msg"][:-4] + ".eml"):
+            os.remove(os.path.join(self.root, rel.replace("\\", "/")))
 
     def row(self, eid):
         return {r["EntryID"]: r for r in read_index(self.root)}[eid]
@@ -985,7 +1026,7 @@ class EndToEnd(unittest.TestCase):
         finally:
             self.restore()
         shown = [p for p in world.progress if p[0].startswith("Step 2 of 5:  Archiving the new emails")]
-        self.assertEqual(sorted({p[1] for p in shown}), [0, 20, 40, 60, 80])
+        self.assertEqual(sorted({p[1] for p in shown} - {100}), [0, 20, 40, 60, 80])    # (100: only on a busy PC)
         self.assertEqual([p[1] for p in shown], sorted(p[1] for p in shown), "it only goes up")
         self.assertIn("  -  2 of 5 done", " ".join(p[0] for p in shown))
         steps = [p[3] for p in shown]
@@ -1124,13 +1165,13 @@ class EndToEnd(unittest.TestCase):
         os.remove(os.path.join(self.root, "Email Archive (EML).pdf"))
         state = os.path.join(self.root, "_System", "Portfolio.txt")
         text = read_file(state)[2:].decode("utf-16-le")
-        text = "".join(l for l in text.splitlines(True) if "(EML)" not in l).replace("/v2", "/v1")
+        text = "".join(l for l in text.splitlines(True) if "(EML)" not in l).replace("/v3", "/v1")
         with open(state, "wb") as fh:
             fh.write(b"\xff\xfe" + text.encode("utf-16-le"))
         before = read_file(os.path.join(self.root, "Email Archive.pdf"))
         result, world = self.run_export(mb)
         n = len(self.all_ids(mb))
-        self.assertEqual(self.first_ok(result), [0, n, 0, n])
+        self.assertEqual(self.first_ok(result)[:4], [0, n, 0, n])
         self.assertIn("Making the .eml copies of %d email(s)" % n, self.events())
         self.assertNotEqual(read_file(os.path.join(self.root, "Email Archive.pdf")), before,
                             "the old portfolio is written again with the new names")
@@ -1144,6 +1185,776 @@ class EndToEnd(unittest.TestCase):
         result, world = self.run_export(mb)
         self.assertEqual(result, "NOT STARTED")
         self.assertTrue(any("EmailIndex.tsv" in a for a in world.asked), world.asked)
+
+    # ------------------------------------------------------------------ emails moved in Outlook after they were archived
+    def backed_up_mailbox(self):
+        """The mailbox of make_mailbox, and its backup (made once, then copied for each test)."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        cls = type(self)
+        if cls.first_backup is None:
+            self.first_ok(self.run_export(mb)[0])
+            cls.first_backup = tempfile.mkdtemp(prefix="e2e_first_")
+            shutil.copytree(self.root, cls.first_backup + "/Backup")
+        else:
+            shutil.rmtree(self.root)
+            shutil.copytree(cls.first_backup + "/Backup", self.root)
+        self.inbox, self.sent = self.store_root.children[:2]
+        self.client = self.inbox.children[0]
+        self.old_problems = self.problems()
+        self.assertEqual((self.inbox.name, self.sent.name, self.client.name), ("Inbox", "Sent Items", "Client A \u00e9"))
+        return mb
+
+    def check_moves(self, mb, moved, archived=0, no_empty_folders=True, setup=None, start=None, **checks):
+        """A run that moves so many emails in the backup and archives so many;
+        the next one finds nothing to do."""
+        ids = checks.pop("ids", None) or self.all_ids(mb)
+        result, world = self.run_export(mb, start=start, setup=setup)
+        got = self.first_ok(result)
+        self.assertEqual((got[0], got[2], got[4]), (archived, 0, moved), (result, self.events()[-3000:]))
+        self.check_backup(mb, ids, **checks)
+        if no_empty_folders:
+            empty = [d for d, dirs, names in os.walk(os.path.join(self.root, "Email Files")) if not dirs and not names]
+            self.assertEqual(empty, [])
+        before = snapshot_tree(self.root)
+        result, again = self.run_export(mb, start=start, setup=setup)
+        got = self.first_ok(result)
+        self.assertEqual((got[0], got[2], got[4]), (0, 0, 0), result)
+        after = snapshot_tree(self.root)
+        self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
+                          and not k.startswith(("logs", "_system"))}, set(), "the second run changed something")
+        self.check_backup(mb, ids, **checks)
+        return world
+
+    def test_moved_emails_in_a_microsoft_365_mailbox(self):
+        """A moved email gets a new ID there: it is recognised, and its files move; nothing is
+        archived or converted again."""
+        for how in ("tables", "one by one", "temporary IDs"):
+            with self.subTest(how=how):
+                mb = self.backed_up_mailbox()
+                deep = self.inbox.add("Projects").add("2019")
+                mb.move("E01", deep, "E01m")                      # with attachments
+                mb.move("E02", self.client, "E02m")
+                mb.move("E07", self.inbox, "E07m")
+                mb.move("E12", deep, "E12m")
+
+                def setup(w):
+                    w.table_mode = None if how == "one by one" else "works"
+                    w.short_ids = how == "temporary IDs"
+                world = self.check_moves(mb, 4, setup=setup)
+                self.assertEqual(world.convert_calls, 0)
+                self.assertFalse(any(op.startswith("SaveAs ") for op in world.op_log), "nothing is archived again")
+                self.assertIn("Moved to other folders, as in Outlook: 4", self.summary(world))
+                self.assertIn(" - all of them", self.summary(world))
+                self.assertIn("Moved, as in Outlook, from me@example.com\\Inbox to me@example.com\\Inbox\\Projects\\2019",
+                              self.events())
+                self.assertEqual(self.problems(), self.old_problems)
+
+    def test_moved_emails_that_keep_their_ids(self):
+        """So it is in a data file (.pst), and when a folder is renamed."""
+        for how in ("tables", "one by one"):
+            with self.subTest(how=how):
+                mb = self.backed_up_mailbox()
+                mb.move("E01", self.client)
+                mb.move("E03", self.inbox.add("Done"))
+                self.client.name = "Client B"                     # (E07 and E08 are in it)
+                world = self.check_moves(mb, 4, setup=lambda w: setattr(w, "table_mode", "works" if how == "tables" else None))
+                self.assertEqual(world.convert_calls, 0)
+                self.assertFalse(os.path.exists(os.path.join(self.root, "Email Files/me@example.com/Inbox/Client A \u00e9")))
+                self.assertEqual(self.problems(), self.old_problems)
+
+    def test_folders_moved_and_renamed_with_new_ids(self):
+        """A whole folder dragged into another one, in a Microsoft 365 mailbox."""
+        mb = self.backed_up_mailbox()
+        clients = self.store_root.add("Clients")
+        self.inbox.children.remove(self.client)
+        clients.children.append(self.client)
+        self.client.parent = clients
+        self.client.name = "A: the first / best?"
+        for it in self.client.items:
+            it["EntryID"] += "m"
+        self.check_moves(mb, 2)
+
+    def test_copied_email_is_archived_as_a_copy(self):
+        mb = self.backed_up_mailbox()
+        mb.copy("E03", self.client, "E03c")
+        self.check_moves(mb, 0, archived=1)
+        # the copy moves, and the original goes where the copy was: nobody can tell the two apart, so the files
+        # that are there already stay, and the others move.  Then both are in one folder (the same name, so " (2)")
+        done = self.inbox.add("Done")
+        mb.move("E03c", done, "E03d")
+        mb.move("E03", self.client, "E03n")
+        self.check_moves(mb, 1)
+        mb.move("E03n", done, "E03o")
+        self.check_moves(mb, 1)
+        self.assertEqual(sorted(re.sub(r".* - Re Fw plan draft v2", "", self.row(k)["Msg"]) for k in ("E03d", "E03o")),
+                         [" (2).msg", ".msg"])
+
+    def test_deleted_emails_stay_where_they_are_in_the_backup(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        inbox = self.store_root.children[0]
+        client = inbox.children[0]
+        bin_ = self.store_root.add("Deleted Items", "deleted")
+        self.new_email(mb, "D01", "Deleted before the first run", 12, folder=bin_)
+        self.first_ok(self.run_export(mb)[0])
+        before = {k: self.row(k)["Msg"] for k in ("E01", "E07", "E02")}
+        mb.move("E01", bin_, "E01d")
+        mb.move("E07", bin_)                                      # (a data file: the same ID)
+        mb.move("E02", bin_.add("A deleted folder"), "E02d")
+        stay = {"E01d": self.path_of(inbox), "E02d": self.path_of(inbox), "E07": self.path_of(client)}
+        world = self.check_moves(mb, 0, folders=stay)
+        self.assertEqual([self.row(k)["Msg"] for k in ("E01d", "E07", "E02d")], [before[k] for k in ("E01", "E07", "E02")])
+        self.assertIn("In Deleted Items now, so they stay in their folders in the backup: 2.", self.events())
+        self.assertNotIn("Moved to other folders", self.summary(world))
+        # taken out of there again: back in the same folder, or in another one
+        mb.move("E01d", client, "E01r")
+        mb.move("E07", client)
+        mb.move("E02d", inbox, "E02r")
+        mb.move("D01", inbox, "D01r")
+        self.check_moves(mb, 2)
+
+    def test_mailbox_with_another_name_moves_nothing(self):
+        mb = self.backed_up_mailbox()
+        old = {it["EntryID"]: self.path_of(f) for f, it in mb.all_items()}
+        self.store_root.name = "Renamed mailbox"
+        self.new_email(mb, "N01", "Under the new name", 20)
+        self.check_moves(mb, 0, archived=1, folders=old)
+
+    def test_emails_moved_to_and_from_a_data_file(self):
+        mb = self.backed_up_mailbox()
+        pst = mb.add_store("Archive 2018", "S2")
+        pin = pst.add("Inbox", "inbox")
+        pst.add("Sent Items", "sent")
+        old = pin.add("Old clients")
+        pin.items.append(fo.email_data("P01", "From a client", received=dt.datetime(2018, 6, 1, 8, 0, 0)))
+        self.first_ok(self.run_export(mb, start=pst)[0])
+        mb.move("E08", old, "P-E08")
+        mb.move("P01", self.client, "E-P01")
+        both = self.expected_ids(mb)
+        result, world = self.run_export(mb, start=pst)            # each run sees one of them
+        self.assertEqual(self.first_ok(result)[::4], [0, 1])
+        self.check_moves(mb, 1, ids=both)
+        # the data file is closed: is an email that looks the same a copy?  It cannot be told, so it is archived too.
+        it = mb.move("P-E08", self.client, "E08again")
+        gone = {"P-E08": (old, dict(it, EntryID="P-E08"))}
+        pst.removed = True
+        self.check_moves(mb, 0, archived=1, ids=both | {"E08again"}, gone=gone)
+
+    def test_sent_email_that_leaves_sent_items_stays_sent(self):
+        mb = self.backed_up_mailbox()
+        mb.move("E09", self.client, "E09m")                       # sent from an address of this Outlook
+        mb.move("E10", self.client, "E10m")                       # ... and from another one
+        self.still_sent = {"E10m"}
+        self.check_moves(mb, 2)
+        self.new_email(mb, "N01", "So that the portfolios are written again", 20)
+        self.check_moves(mb, 0, archived=1)
+        mb.move("E10m", self.inbox, "E10n")
+        self.still_sent = {"E10n"}
+        self.check_moves(mb, 1)
+
+    def test_how_a_moved_email_is_recognised(self):
+        """By what the index notes of it - or, for an email an earlier version archived, by its .msg copy."""
+        for older in (False, True):
+            with self.subTest(older_version=older):
+                mb = self.backed_up_mailbox()
+                has = {"K0": ("key",), "K1": ("id",), "K2": ("key", "id"), "T0": ("id",), "T1": ("key", "id"), "T2": ("key",),
+                       "T3": ()}
+                for n, (k, what) in enumerate(has.items()):
+                    it = self.new_email(mb, k, "Automatic report", 30 + n)
+                    it["SearchKey"], it["MessageID"] = it["SearchKey"] if "key" in what else "", \
+                        it["MessageID"] if "id" in what else ""
+                self.first_ok(self.run_export(mb)[0])
+                if older:
+                    self.older_index()
+                # by its key alone, its message ID alone (its key could be another one now), or both
+                gone = {}
+                mb.move("K0", self.client, "K0m")
+                mb.move("K1", self.client, "K1m")["SearchKey"] = "4B31"
+                mb.move("K2", self.client, "K2m")
+                # not the same email, or it cannot be told: another message ID - even if the key is the same -
+                # another key, or nothing to go by although all the rest is the same
+                for k, change in (("T0", {"MessageID": "<another@mail.example.com>"}),
+                                  ("T1", {"MessageID": "<another@mail.example.com>"}),
+                                  ("T2", {"SearchKey": "5432"}), ("T3", {})):
+                    it = next(it for it in self.inbox.items if it["EntryID"] == k)
+                    gone[k] = (self.inbox, dict(it))
+                    self.inbox.items.remove(it)
+                    self.client.items.append(dict(it, EntryID=k + "new", **change))
+                result, world = self.run_export(mb)
+                self.assertEqual(self.first_ok(result)[::4], [4, 3])
+                opened = [op for op in world.op_log if op.startswith("CopyFile") and op.endswith("email.msg")]
+                self.assertEqual(len(opened), 4 + (7 if older else 1), opened)       # (4: to make the .eml copies)
+                next(it for it in self.client.items if it["EntryID"] == "K1m")["SearchKey"] = ""   # (as in its .msg copy)
+                self.check_backup(mb, self.all_ids(mb) | set(gone), gone=gone)
+                self.assertEqual(self.first_ok(self.run_export(mb)[0])[::4], [0, 0])
+
+    def test_folder_lists_with_dates_a_second_off(self):
+        """(Outlook could round a time in a folder's list.)  Emails a second apart stay apart."""
+        mb = self.backed_up_mailbox()
+        self.new_email(mb, "A1", "Automatic report", 30)["MessageID"] = ""
+        self.new_email(mb, "A2", "Automatic report", 30)["MessageID"] = ""
+        second = next(it for _, it in mb.all_items() if it["EntryID"] == "A2")
+        second["ReceivedTime"] = (dt.datetime.fromisoformat(second["ReceivedTime"]) + dt.timedelta(seconds=1)).isoformat()
+        for off in (-1, 0.6, 1):
+            with self.subTest(off=off):
+                shutil.rmtree(self.root)
+                shutil.copytree(self.first_backup + "/Backup", self.root)
+                box = copy.deepcopy(mb)
+                self.store_root = box.stores[0]
+                client = self.store_root.children[0].children[0]
+                self.assertEqual(self.first_ok(self.run_export(box)[0])[0], 2)
+                for k in ("E01", "E09", "A1", "A2"):
+                    box.move(k, client, k + "m")
+                self.check_moves(box, 4, setup=lambda w: setattr(w, "list_dates_off", off))
+
+    def test_old_id_that_still_opens_a_moved_email(self):
+        """Then the email it opens is the moved one, not a second one."""
+        mb = self.backed_up_mailbox()
+        mb.move("E01", self.client, "E01m", old_id_opens=True)
+        mb.move("E07", self.inbox, "E07m", old_id_opens=True)
+        mb.copy("E03", self.client, "E03c")
+        self.check_moves(mb, 2, archived=1)
+
+    def test_copy_that_gets_the_name_of_a_moved_email(self):
+        """An email moves out of a folder, and a copy of it is archived there under the name that is
+        free then: if the moves are undone, the copy's files must not be taken for its own."""
+        for tables in ("works", None):
+            for cut in ("crash", "index"):
+                with self.subTest(tables=tables, cut=cut):
+                    mb = self.backed_up_mailbox()
+                    was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+                    mb.copy("E07", self.client, "E07c")
+                    mb.move("E07", self.inbox, "E07m")            # (the Inbox is listed before the folder in it)
+                    mode = lambda w: setattr(w, "table_mode", tables)
+                    if cut == "crash":
+                        self.cut_short(mb, lambda op: op.startswith("Write EmailIndex.tsv.new"), setup=mode)
+                    else:
+                        def setup(w):
+                            mode(w)
+                            w.fail_move = lambda src, dst: dst.endswith(".old")
+                        self.first_ok(self.run_export(mb, setup=setup)[0])
+                        self.check_backup(mb, self.all_ids(mb) - {"E07m"} | {"E07"}, gone={"E07": was["E07"]})
+                    result, world = self.run_export(mb, setup=mode)
+                    self.assertEqual(self.first_ok(result)[::4], [int(cut == "crash"), 1])
+                    self.check_backup(mb, self.all_ids(mb))
+                    self.check_moves(mb, 0, setup=mode)
+
+    def test_name_whose_files_are_still_to_be_put_back(self):
+        """Files of a move that was cut short cannot be put back yet: no new email gets their name."""
+        mb = self.backed_up_mailbox()
+        was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+        mb.move("E07", self.inbox, "E07m")
+        self.cut_short(mb, lambda op: op.startswith("Write EmailIndex.tsv.new"))
+        other = mb.copy("E07m", self.client, "N07")               # another email of that second, sender and subject
+        other.update(MessageID="<n07@mail.example.com>", SearchKey="4E3037", Body="another text")
+        fail = lambda src, dst: "Weekly report" in src
+        result, world = self.run_export(mb, setup=lambda w: setattr(w, "fail_move", fail))
+        self.assertEqual(self.first_ok(result)[::4], [1, 0])
+        self.assertIn("could not all be undone yet", self.problems())
+        self.assertIn("Weekly report (2).msg", self.row("N07")["Msg"])
+        self.assertEqual(len({r["Msg"].lower() for r in read_index(self.root)}), len(read_index(self.root)))
+        self.check_moves(mb, 1)
+
+    def test_two_different_emails_that_look_the_same(self):
+        """(Automatic reports, say.)  One is in the backup and gone from Outlook; the other one, of the same
+        second, sender, recipients and subject, is new.  It must not pass for the first one, whatever is
+        known about that."""
+        for how, older in ((how, older) for how in ("other keys", "encrypted", "no keys", "cannot be opened", "deleted by hand")
+                           for older in (False, True)):
+            with self.subTest(how=how, older_version=older):
+                mb = self.backed_up_mailbox()
+                kw = {"message_class": "IPM.Note.SMIME"} if how == "encrypted" else {}
+                first = self.new_email(mb, "R1", "Automatic report", 30, body="Report of plant A", **kw)
+                other = self.new_email(mb, "R2", "Automatic report", 30, folder=self.client, body="Report of plant B", **kw)
+                if how in ("other keys", "no keys"):
+                    first["MessageID"] = other["MessageID"] = ""
+                if how == "no keys":
+                    first["SearchKey"] = other["SearchKey"] = ""
+                self.assertEqual(self.first_ok(self.run_export(mb, start=self.inbox, recurse=False)[0])[0], 1)
+                if older:
+                    self.older_index()
+                if how == "deleted by hand":
+                    self.delete_files_of("R1")
+                self.inbox.items.remove(first)
+                fail = {"Automatic report"} if how == "cannot be opened" else set()
+                result, world = self.run_export(mb, setup=lambda w: w.fail_open_shared.update(fail))
+                self.assertEqual(self.first_ok(result)[::4], [1, 0])
+                self.first_ok(self.run_export(mb)[0])             # (its .eml, if that could not be made)
+                self.check_backup(mb, self.all_ids(mb) | {"R1"}, gone={"R1": (self.inbox, first)},
+                                  no_eml={"R1", "R2"} if kw else (), deleted={"R1"} if how == "deleted by hand" else ())
+
+    def test_name_of_an_email_whose_files_were_deleted_by_hand(self):
+        """The index still has that name, so no other email gets it: one would take the other's files along."""
+        for new_ids in (False, True):
+            with self.subTest(new_ids=new_ids):
+                mb = self.backed_up_mailbox()
+                self.new_email(mb, "A1", "Order confirmation", 30, body="Order 1")
+                self.new_email(mb, "A2", "Order confirmation", 30, body="Order 2")
+                self.first_ok(self.run_export(mb)[0])
+                self.delete_files_of("A1")
+                self.new_email(mb, "A3", "Order confirmation", 30, body="Order 3")
+                self.check_moves(mb, 0, archived=1, deleted={"A1"})
+                here = "A2"
+                for folder, new in ((self.client, "A2m"), (self.inbox, "A2n")):       # there and back again
+                    mb.move(here, folder, new if new_ids else None)
+                    here = new if new_ids else here
+                    self.check_moves(mb, 1, deleted={"A1"})
+                mb.move("A1", self.client, "A1m" if new_ids else None)
+                self.check_moves(mb, 1, deleted={"A1m" if new_ids else "A1"})
+
+    def test_journal_of_moves_that_cannot_be_read(self):
+        """A crash while an email's files moved, and then a run that cannot see what was moved: an email
+        that is archived in that run does not get the name the index still has for the first one."""
+        for new_id in (None, "E07m"):
+            with self.subTest(new_id=new_id):
+                mb = self.backed_up_mailbox()
+                mb.move("E07", self.inbox, new_id)
+                self.cut_short(mb, lambda op: op.startswith("Write EmailIndex.tsv.new"))
+                other = mb.copy(new_id or "E07", self.client, "N07")
+                other.update(MessageID="<n07@mail.example.com>", SearchKey="4E3037", Body="another text")
+                result, world = self.run_export(mb, setup=lambda w: w.unreadable.add("MovesInProgress.txt"))
+                self.assertEqual(self.first_ok(result)[::4], [1, 0])
+                self.assertIn("could not all be undone yet", self.problems())
+                self.check_moves(mb, 1)
+
+    def test_journal_of_moves_that_cannot_be_deleted(self):
+        """No more emails are moved then: a later crash must not undo what the index has already."""
+        mb = self.backed_up_mailbox()
+        for k in ("E01", "E02", "E03", "E07"):
+            mb.move(k, self.inbox if k == "E07" else self.client, k + "m")
+        self.reload([("MOVES_PER_PASS As Long = 500 ", "MOVES_PER_PASS As Long = 2 ")])
+        try:
+            held = lambda w: setattr(w, "fail_delete", lambda p: p.endswith("MovesInProgress.txt"))
+            result, world = self.run_export(mb, setup=held)
+            self.assertEqual(self.first_ok(result)[::4], [0, 2])
+            self.assertIn("MovesInProgress.txt could not be deleted", self.problems())
+            result, world = self.run_export(mb, setup=held)       # (still not: nothing moves)
+            self.assertEqual(self.first_ok(result)[::4], [0, 0])
+            self.check_moves(mb, 2)
+        finally:
+            self.restore()
+
+    def test_copy_of_an_email_whose_files_cannot_move_yet(self):
+        """An archived email was moved and copied, and its files cannot move in this run: the one of the
+        two that is not in the backup is archived all the same."""
+        for tables, copy_first, stuck in ((t, c, s) for t in ("works", None) for c in (False, True) for s in (False, True)):
+            with self.subTest(tables=tables, copy_first=copy_first, stuck=stuck):
+                mb = self.backed_up_mailbox()
+                was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+                done = self.inbox.add("Done")
+                if stuck:                                         # (a move cut short before cannot be undone)
+                    mb.move("E01", self.client, "E01m")
+                    self.cut_short(mb, lambda op: op.startswith("Write EmailIndex.tsv.new"))
+                mb.copy("E07", self.inbox if copy_first else done, "E07c")
+                mb.move("E07", done if copy_first else self.inbox, "E07m")
+                pdf = os.path.join(self.root, self.row("E07")["Pdf"].replace("\\", "/")).lower()
+
+                def setup(w):
+                    w.table_mode = tables
+                    if stuck:
+                        w.fail_move = lambda src, dst: "Budget for Q2" in src
+                    else:
+                        w.locked.add(pdf)
+                result, world = self.run_export(mb, setup=setup)
+                self.assertEqual(self.first_ok(result)[::4], [1, 0])
+                self.assertIn(" - all of them", self.summary(world))
+                if not stuck:
+                    met_first = "E07c" if copy_first else "E07m"
+                    self.check_backup(mb, self.all_ids(mb) - {met_first} | {"E07"}, gone={"E07": was["E07"]})
+                self.check_moves(mb, 2 if stuck else 1, setup=lambda w: setattr(w, "table_mode", tables))
+
+    def test_email_that_does_not_tell_its_folder(self):
+        """It is looked at one by one, in a second mailbox, and may be an archived one: it is found again there."""
+        mb = self.backed_up_mailbox()
+        pst = mb.add_store("Archive 2018", "S2")
+        old = pst.add("Old mail")
+        mb.copy("E07", old, "P07")
+        mb.copy("E08", old, "P08")
+
+        def setup(w):
+            w.table_mode = None
+            w.no_parent |= {"P07", "P08"}
+        result, world = self.run_export(mb, start=pst, setup=setup)
+        self.assertEqual(self.first_ok(result)[::4], [2, 0])
+        self.check_backup(mb, self.expected_ids(mb))
+
+    def test_unfinished_eml_file_does_not_stay_behind(self):
+        """An .eml copy is put in place under another name first.  One that never got its real name goes,
+        also when its email is moved in Outlook before the next run."""
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                mb = self.backed_up_mailbox()
+                self.new_email(mb, "N01", "Its copy is cut short", 20)
+                if crash:
+                    self.cut_short(mb, lambda op: op.startswith("MoveFile") and op.endswith("cut short.eml"))
+                    self.assertTrue([f for f in snapshot_tree(self.root) if f.endswith(".em_")])
+                else:
+                    world = self.run_export(mb, setup=lambda w: setattr(w, "fail_move", lambda s, d: d.endswith(".eml")))[1]
+                    self.assertIn(".eml copies made: 0  (1 could not be made)", self.summary(world))
+                    self.assertEqual([f for f in snapshot_tree(self.root) if f.endswith(".em_")], [])
+                mb.move("N01", self.client, "N01m")
+                self.check_moves(mb, 1)
+
+    def test_mailbox_whose_emails_all_get_new_ids(self):
+        """(It was moved to another server, say.)  Nothing is archived again, and nothing moves - not even
+        the two copies of one email, although each could be the other."""
+        mb = self.backed_up_mailbox()
+        mb.copy("E07", self.inbox, "E07i")                        # (the Inbox is looked at first, and has the later row)
+        self.first_ok(self.run_export(mb)[0])
+        before = {r["Msg"] for r in read_index(self.root)}
+        for tables in ("works", None):
+            with self.subTest(tables=tables):
+                for _, it in mb.all_items():
+                    it["EntryID"] = "X" + it["EntryID"]
+                self.check_moves(mb, 0, setup=lambda w: setattr(w, "table_mode", tables))
+                self.assertEqual({r["Msg"] for r in read_index(self.root)}, before)
+
+    def test_moved_emails_older_than_the_age_limit(self):
+        """An archived email is followed whatever its age; one that is not archived stays out."""
+        for tables in ("works", None):
+            with self.subTest(tables=tables):
+                mb = self.backed_up_mailbox()
+                old = self.path_of(self.inbox)
+                mb.move("E01", self.client, "E01m")
+                mb.move("E03", self.client)
+                mb.move("E12", self.client, "E12m")
+                mb.copy("E04", self.client, "E04c")               # (a copy that is too old: not archived)
+                self.new_email(mb, "N01", "Too old as well", 20)
+                self.reload([("ONLY_NEWER_THAN_DAYS As Long = 0 ", "ONLY_NEWER_THAN_DAYS As Long = 31 ")])
+                try:
+                    world = self.check_moves(mb, 3, ids=self.all_ids(mb) - {"E04c", "N01"},
+                                             setup=lambda w: setattr(w, "table_mode", tables))
+                    self.assertIn("Outside the age limits: 2", self.summary(world))
+                    self.assertIn("In the backup: 12", self.summary(world))
+                finally:
+                    self.restore()
+
+    def test_following_moves_switched_off(self):
+        mb = self.backed_up_mailbox()
+        old = mb.move("E01", self.client, "E01m")
+        mb.move("E03", self.client)
+        self.reload([("FOLLOW_MOVED_EMAILS As Boolean = True ", "FOLLOW_MOVED_EMAILS As Boolean = False ")])
+        try:
+            self.check_moves(mb, 0, archived=1, ids=self.all_ids(mb) | {"E01"}, folders={"E03": self.path_of(self.inbox)},
+                             gone={"E01": (self.inbox, dict(old, EntryID="E01"))})
+        finally:
+            self.restore()
+
+    def test_moved_email_whose_files_were_deleted_by_hand(self):
+        """It is not archived again - unless an earlier version archived it: then nothing tells it from others."""
+        for older in (False, True):
+            with self.subTest(older_version=older):
+                mb = self.backed_up_mailbox()
+                if older:
+                    self.older_index()
+                was = next(dict(it) for it in self.inbox.items if it["EntryID"] == "E03")
+                self.delete_files_of("E03")
+                mb.move("E03", self.client, "E03m")
+                if older:
+                    self.check_moves(mb, 0, archived=1, ids=self.all_ids(mb) | {"E03"}, deleted={"E03"},
+                                     gone={"E03": (self.inbox, was)})
+                else:
+                    self.check_moves(mb, 1, deleted={"E03m"})
+
+    def test_moved_email_with_a_file_in_use(self):
+        mb = self.backed_up_mailbox()
+        was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+        mb.move("E01", self.client, "E01m")
+        mb.move("E02", self.client, "E02m")
+        att = os.path.join(self.root, self.row("E01")["AttFiles"].split("|")[0].replace("\\", "/"))
+        result, world = self.run_export(mb, setup=lambda w: w.locked.add(att.lower()))
+        self.assertEqual(self.first_ok(result)[::4], [0, 1])
+        self.assertIn("its files could not be moved there yet", self.problems())
+        self.assertIn(" - all of them", self.summary(world))
+        self.check_backup(mb, self.all_ids(mb) - {"E01m"} | {"E01"}, gone={"E01": was["E01"]})
+        self.check_moves(mb, 1)
+
+    def test_files_that_cannot_be_put_back_at_once(self):
+        """A move fails half-way and so does undoing it: the next run puts things right."""
+        mb = self.backed_up_mailbox()
+        mb.move("E01", self.client, "E01m")
+        mb.move("E02", self.client, "E02m")
+        mb.move("E03", self.client)
+        self.new_email(mb, "N01", "New mail is archived all the same", 20)
+
+        def fail(src, dst):                                       # the .eml cannot move, nor the .msg back
+            return src.endswith("Budget for Q2.eml") or (src.endswith("Budget for Q2.msg") and "Client A" in src)
+        for run in range(2):
+            result, world = self.run_export(mb, setup=lambda w: setattr(w, "fail_move", fail))
+            self.assertEqual(self.first_ok(result)[::4], [1 - run, 0])
+            self.assertTrue(os.path.exists(os.path.join(self.root, "_System", "MovesInProgress.txt")))
+            self.assertIn("  could not all be undone yet" if run else "which also puts back those already moved",
+                          "  " + re.sub(r"^.*Moves in Email Files that were cut short", " ", self.problems(), flags=re.S)
+                          if run else self.problems())
+        self.check_moves(mb, 3)
+
+    def test_index_that_cannot_be_written_while_emails_move(self):
+        mb = self.backed_up_mailbox()
+        was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+        mb.move("E01", self.client, "E01m")
+        mb.move("E03", self.client)
+        result, world = self.run_export(mb, setup=lambda w: setattr(w, "fail_move", lambda src, dst: dst.endswith(".old")))
+        self.assertEqual(self.first_ok(result)[::4], [0, 0])
+        self.assertIn("Their files go back, and the next run moves them again.", self.problems())
+        self.check_backup(mb, self.all_ids(mb) - {"E01m"} | {"E01"}, gone={"E01": was["E01"]},
+                          folders={"E03": self.path_of(self.inbox)})
+        self.check_moves(mb, 2)
+
+    def test_moved_to_a_folder_with_a_very_long_path(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        inbox = self.store_root.children[0]
+        self.new_email(mb, "L01", "Long names", 20, attachments=[("a" * 90 + ".txt", b"x")])
+        self.first_ok(self.run_export(mb)[0])
+        before = self.row("L01")["Msg"]
+        deep = inbox
+        for name in ("Projects of the last ten years and longer", "Contracts with the agencies of the state", "Correspondence"):
+            deep = deep.add(name)
+        mb.move("L01", deep, "L01m")
+        self.check_moves(mb, 1, files_elsewhere={"L01m"})
+        self.assertEqual(self.row("L01m")["Msg"], before)
+        self.assertIn("as their paths would be too long for Windows in the new folder", self.problems())
+
+    def test_stop_while_emails_are_moved(self):
+        mb = self.backed_up_mailbox()
+        was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+        moved = ["E01", "E02", "E03", "E04", "E05"]
+        for k in moved:
+            mb.move(k, self.client, k + "m")
+        self.new_email(mb, "N01", "New", 20)
+
+        def setup(w):                                             # the window is closed after the second one
+            w.stop_when = lambda w: len({op.split(" -> ")[0] for op in w.op_log if op.startswith("MoveFile")
+                                         and op.endswith(".msg")}) >= 2
+        result, world = self.run_export(mb, setup=setup)
+        done = self.first_ok(result)[4]
+        self.assertEqual((self.first_ok(result)[0], done), (0, 2))
+        ids = {r["EntryID"] for r in read_index(self.root)}
+        self.assertEqual(ids, self.all_ids(mb) - {"N01"} - {k + "m" for k in moved[2:]} | set(moved[2:]))
+        self.check_backup(mb, ids, gone={k: was[k] for k in moved[2:]})
+        self.check_moves(mb, 3, archived=1)
+
+    def test_emails_that_change_places(self):
+        """The portfolios follow although the number of emails, and of bytes, in them is the same."""
+        mb = self.backed_up_mailbox()
+        for a, b in (("m", "n"), ("", "")):
+            mb.move("E03" if a == "m" else "E03m", self.client if a == "m" else self.inbox, "E03m" if a == "m" else None)
+            mb.move("E07" if a == "m" else "E07m", self.inbox if a == "m" else self.client, "E07m" if a == "m" else None)
+            self.check_moves(mb, 2)
+
+    def test_email_made_again_and_moved(self):
+        """An email that has no PDF yet is made again in the next run; in the meantime it was moved."""
+        for new_id in (None, "E07m"):
+            with self.subTest(new_id=new_id):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+                self.first_ok(self.run_export(mb, setup=lambda w: w.fail_convert.update({"Weekly report": 1}))[0])
+                mb.move("E07", self.store_root.children[0], new_id)
+                here = new_id or "E07"
+                result, world = self.run_export(mb)
+                if new_id:                                        # moved now, made again in the next run
+                    self.check_backup(mb, self.all_ids(mb), statuses={"E07m": "OriginalOnly", "E08": "Success"})
+                    self.assertEqual(self.first_ok(result)[::4], [1, 1])
+                    self.assertEqual(self.first_ok(self.run_export(mb)[0])[::4], [1, 0])
+                else:
+                    self.assertEqual(self.first_ok(result)[::4], [2, 0])
+                self.check_backup(mb, self.all_ids(mb), statuses={here: "Success", "E08": "Success"})
+
+    def test_email_made_again_in_a_mailbox_with_temporary_ids(self):
+        """Its folder's list has it under another ID, so it looks like a moved one - which it can be as well."""
+        for new_id in ("stays", None, "E07m"):
+            with self.subTest(new_id=new_id):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+                short = lambda w: setattr(w, "short_ids", True)
+
+                def no_pdf(w):
+                    short(w)
+                    w.fail_convert.update({"Weekly report": 1})
+                self.first_ok(self.run_export(mb, setup=no_pdf)[0])
+                if new_id != "stays":
+                    mb.move("E07", self.store_root.children[0], new_id)
+                here = new_id if new_id == "E07m" else "E07"
+                for made_again, moved in (((1, 1), (1, 0)) if here == "E07m" else ((2, 0),)):
+                    self.assertEqual(self.first_ok(self.run_export(mb, setup=short)[0])[::4], [made_again, moved])
+                self.check_backup(mb, self.all_ids(mb), statuses={here: "Success", "E08": "Success"})
+                self.check_moves(mb, 0, setup=short)
+
+    def test_name_of_an_email_made_again_is_used_by_another(self):
+        """The old files of an email that is made again go; a copy of that email may get their
+        names in the same run, and must not go with them - nor after a crash."""
+        for moved_there, crash in ((False, False), (True, False), (True, True)):
+            with self.subTest(moved_there=moved_there, crash=crash):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                mb = self.make_mailbox()
+                self.mailbox_accounts = mb.accounts
+                inbox = self.store_root.children[0]
+                client = inbox.children[0]
+                if moved_there:
+                    mb.copy("E07", inbox, "E07c")
+                self.first_ok(self.run_export(mb, setup=lambda w: w.fail_convert.update({("Weekly report", 1): 1}))[0])
+                if moved_there:
+                    self.assertEqual(self.first_ok(self.run_export(mb, start=inbox, recurse=False)[0])[0], 1)
+                    mb.move("E07c", client, "E07d")
+                else:
+                    mb.copy("E07", client, "E07d")
+                    client.items.append(client.items.pop(0))      # (E07 comes last, and its copy after it)
+                    client.items.append(client.items.pop(next(i for i, it in enumerate(client.items)
+                                                              if it["EntryID"] == "E07d")))
+                one_by_one = lambda w: setattr(w, "table_mode", None)     # (E07 is made again, and then the other one moves)
+                if crash:
+                    self.cut_short(mb, lambda op: op.startswith("Write EmailIndex.tsv.new"), setup=one_by_one)
+                result, world = self.run_export(mb, setup=one_by_one)
+                self.first_ok(result)
+                self.check_backup(mb, self.all_ids(mb), statuses={"E07": "Success"})
+                self.first_ok(self.run_export(mb)[0])
+                self.check_backup(mb, self.all_ids(mb), statuses={"E07": "Success", "E07d": "Success"})
+
+    def test_portfolio_has_the_eml_copy_of_an_email_made_again(self):
+        """Its new .eml copy can be exactly as big as the earlier one, and still not be the same."""
+        mb = self.backed_up_mailbox()
+        self.new_email(mb, "O1", "Order", 30, body="Order 1")
+        self.first_ok(self.run_export(mb)[0])
+        self.new_email(mb, "O2", "Order", 30, body="Order 2")
+        self.first_ok(self.run_export(mb, setup=lambda w: w.fail_convert.update({("Order", 1): 1}))[0])
+        self.assertIn("Order (2).msg", self.row("O2")["Msg"])
+        time.sleep(1.1)                                       # (two runs are never in one second)
+        self.assertEqual(self.first_ok(self.run_export(mb)[0])[::4], [1, 0])
+        self.assertIn("Order (3).msg", self.row("O2")["Msg"])
+        self.check_backup(mb, self.all_ids(mb), statuses={"O1": "Success", "O2": "Success"})
+
+    def test_crash_before_the_old_files_of_an_email_made_again_go(self):
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        self.first_ok(self.run_export(mb, setup=lambda w: w.fail_convert.update({"Weekly report": 1}))[0])
+        self.cut_short(mb, lambda op: op.startswith("DeleteFile") and op.endswith("Weekly report.msg") and "Email Files" in op)
+        self.first_ok(self.run_export(mb)[0])
+        self.check_backup(mb, self.all_ids(mb), statuses={"E07": "Success", "E08": "Success"})
+
+    def test_outlook_stuck_on_comparing_an_email(self):
+        """(An email that an earlier version archived.)  The next run does not open that .msg copy again, so
+        it cannot be told whether it is the same email: it is archived as a new one."""
+        mb = self.backed_up_mailbox()
+        self.older_index()
+        was = next(dict(it) for it in self.inbox.items if it["EntryID"] == "E01")
+        mb.move("E01", self.client, "E01m")
+        mb.move("E02", self.client, "E02m")
+        its_msg = self.row("E01")["Msg"]
+        opens = lambda op: op.startswith("CopyFile") and its_msg in op and op.endswith("email.msg")
+        self.cut_short(mb, opens)
+        world = self.check_moves(mb, 1, archived=1, ids=self.all_ids(mb) | {"E01"}, gone={"E01": (self.inbox, was)})
+        self.assertFalse(any(opens(op) for op in world.op_log))
+        self.assertIn("Outlook stopped while it had the archived copy of an email open", self.problems())
+        self.assertFalse(os.path.exists(os.path.join(self.root, "_System", "EmlNotMade.txt")))
+
+    def test_encrypted_email_that_is_moved_is_not_tried_again(self):
+        mb = self.backed_up_mailbox()
+        self.new_email(mb, "S01", "Secret", 9, message_class="IPM.Note.SMIME")
+        self.first_ok(self.run_export(mb)[0])
+        for folder, new_id in ((self.client, "S01m"), (self.inbox, "S01n")):
+            mb.move("S01" if new_id == "S01m" else "S01m", folder, new_id)
+            self.check_moves(mb, 1, no_eml={new_id})
+        self.assertEqual(self.events().count("No .eml copy: the email is encrypted"), 1)
+
+    def test_comparing_that_fails(self):
+        """Better twice in the backup than not at all."""
+        mb = self.backed_up_mailbox()
+        was = {it["EntryID"]: (f, dict(it)) for f, it in mb.all_items()}
+        for k in ("E01", "E07", "E03"):
+            mb.move(k, self.inbox if k == "E07" else self.client, k + "m")
+        for tables in ("works", None):
+            for where, instead, twice in (
+                    ("        keys = ItemKeys(it) ",
+                     '        If StrComp(ownId, "E07m") = 0 Then Err.Raise 5, , "injected"\r\n        keys = ItemKeys(it) ', ["E07"]),
+                    ("    ReadIndexLines wanted, byLine, lineOf\r\n", '    Err.Raise 5, , "injected"\r\n', ["E01", "E07", "E03"])):
+                with self.subTest(tables=tables, where=where):
+                    shutil.rmtree(self.root)
+                    shutil.copytree(self.first_backup + "/Backup", self.root)
+                    self.reload([(where, instead)])
+                    try:
+                        result, world = self.run_export(mb, setup=lambda w: setattr(w, "table_mode", tables))
+                        self.assertEqual(self.first_ok(result)[::4], [len(twice), 3 - len(twice)])
+                        self.assertIn("injected", self.problems())
+                        self.check_backup(mb, self.all_ids(mb) | set(twice), gone={k: was[k] for k in twice})
+                    finally:
+                        self.restore()
+
+    def test_moved_email_seen_through_a_search_folder(self):
+        mb = self.backed_up_mailbox()
+        it = mb.move("E07", self.inbox, "E07m")
+        same = mb.move("E03", self.client)
+        search = self.store_root.add_search("Unread", [it, same])
+        self.check_moves(mb, 1, start=search, folders={"E03": self.path_of(self.inbox)})
+        self.check_moves(mb, 1)                                   # (one that kept its ID: when its folder is looked at)
+
+    def test_crash_at_many_points_while_emails_move(self):
+        """The same as above, for a run that finds emails moved in Outlook, with and without new IDs,
+        and new mail: in several batches, and in one with the emails looked at one by one."""
+        snap = self.base + "_snap"
+        keep = self.base + "_keep"
+        mb = self.backed_up_mailbox()
+        shutil.copytree(self.base, keep)
+        self.addCleanup(shutil.rmtree, keep, True)
+        mb.move("E01", self.client, "E01m")
+        mb.move("E02", self.inbox.add("Done"), "E02m")
+        mb.move("E10", self.client, "E10m")
+        mb.move("E12", self.store_root.add("Deleted Items", "deleted"), "E12m")
+        mb.move("E03", self.client)
+        self.client.name = "Client B"
+        mb.copy("E04", self.client, "E04c")
+        mb.copy("E09", self.sent, "E09c")                         # (it gets the name E09 had)
+        mb.move("E09", self.inbox, "E09m")
+        self.new_email(mb, "N01", "New", 20, attachments=[("notes.txt", b"hello")])
+        self.still_sent = {"E10m"}
+        stays = {"E12m": self.path_of(self.inbox)}
+        how_many, _, share = os.environ.get("E2E_CRASH_POINTS", "8").partition(":")
+        kinds = ["MovesInProgress", "EmailIndex.tsv.new", "SentHints", "email.msg"]
+        for tables, per_batch in (("works", 2), (None, 500)):
+            self.reload([("MOVES_PER_PASS As Long = 500 ", "MOVES_PER_PASS As Long = %d " % per_batch)])
+            try:
+                mode = lambda w: setattr(w, "table_mode", tables)
+                shutil.rmtree(self.base)
+                shutil.copytree(keep, self.base)
+                result, world = self.run_export(mb, setup=mode)
+                self.assertEqual(self.first_ok(result)[::4], [3, 7])
+                self.check_backup(mb, self.all_ids(mb), folders=stays)
+                log = list(world.op_log)
+                if how_many == "all":
+                    points = list(range(1, len(log) + 1))
+                else:                                             # (mostly what is about the moves)
+                    points = pick_crash_points([op if any(k in op for k in kinds + ["MoveFile"]) else "" for op in log],
+                                               int(how_many) if tables else 2, kinds)
+                if share:
+                    shard, shards = (int(x) for x in share.split("/"))
+                    points = points[shard - 1::shards]
+                for k in points:
+                    for again in (0, 7):                          # (0: the repair runs through; 7: it is cut short as well)
+                        if again and (k % 5 or not any("MovesInProgress" in op for op in log[:k])):
+                            continue
+                        with self.subTest(crash_before=log[k - 1][:120], at=k, again=again, tables=tables):
+                            shutil.rmtree(self.base)
+                            shutil.copytree(keep, self.base)
+                            for crash_at in (k, again):
+                                if crash_at:
+                                    shutil.rmtree(snap, ignore_errors=True)
+                                    result, world = self.run_export(mb, crash_at=crash_at, snapshot=snap, setup=mode)
+                                    self.assertTrue(world.dead, "the crash did not happen")
+                                    shutil.rmtree(self.base)
+                                    shutil.move(snap, self.base)
+                            errors_before = self.problems().count("| ERROR |")
+                            result, world = self.run_export(mb, setup=mode)
+                            self.first_ok(result)
+                            self.check_backup(mb, self.all_ids(mb), folders=stays)
+                            self.assertEqual(self.problems().count("| ERROR |"), errors_before,
+                                             "the repair run reported errors")
+            finally:
+                self.restore()
 
     # ------------------------------------------------------------------ more mailboxes, more parts
     def test_second_mailbox_and_sent_detection(self):
@@ -1292,14 +2103,14 @@ def part_no(name):
     return int(m.group(1)) if m else 1
 
 
-def pick_crash_points(log, spread):
+def pick_crash_points(log, spread, more_kinds=()):
     """The first file operation of each kind that matters, a few in the middle
     of committing an email, the last one, and `spread` more over the whole run."""
     points = set()
     kinds = ["CreateFolder", "transaction.txt", "SaveAs ", "Convert", "SaveAsFile", "committed.txt",
              "MoveFile", "EmailIndex", "Write EmailIndex", "DeleteFolder", "ModifyDate", ".em_", "Email Archive.pdf",
              "Email Archive (EML).pdf", "Portfolio.txt", "EmlNotMade", "RUNNING.lock", "DeleteFile"]
-    for kind in kinds:
+    for kind in kinds + list(more_kinds):
         hits = [i + 1 for i, op in enumerate(log) if kind in op]
         if hits:
             points.add(hits[0])

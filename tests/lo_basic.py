@@ -23,6 +23,29 @@ import uuid
 import uno  # noqa: F401  (provided by LibreOffice's python3-uno package)
 
 LIBRARY = "VbaUnderTest"
+MODULE_TEXT = 63 * 1024      # with more characters in a module, LibreOffice garbles some of its texts without a word
+
+
+def text_size(source: str) -> int:
+    """How many characters LibreOffice keeps for a module: every different string, name and
+    number once, each with an end mark (a number with its type as well)."""
+    kept = set()
+    for line in source.replace("\r\n", "\n").split("\n"):
+        code = ""
+        i = 0
+        while i < len(line) and line[i] != "'":
+            if line[i] == '"':
+                end = i + 1
+                while end < len(line) and (line[end] != '"' or line[end + 1:end + 2] == '"'):
+                    end += 2 if line[end] == '"' else 1
+                kept.add(line[i:end])                 # (with its quote: never the same as a name)
+                code += " "
+                i = end + 1
+            else:
+                code += line[i]
+                i += 1
+        kept.update(re.findall(r"[\w.]+", code.replace(".", " ") if not re.search(r"\d\.\d", code) else code))
+    return sum(len(text) + (3 if text[0].isdigit() else 1) for text in kept)
 
 
 def prepare_vba_source(source: str) -> str:
@@ -97,9 +120,13 @@ class LibreOfficeBasic:
         return self
 
     def add_module(self, name: str, vba_source: str):
+        source = prepare_vba_source(vba_source)
+        if text_size(source) > MODULE_TEXT:
+            raise AssertionError("module %s: %d characters of texts and names are too many for LibreOffice (%d); "
+                                 "test it in smaller parts" % (name, text_size(source), MODULE_TEXT))
         if self.lib.hasByName(name):
             self.lib.removeByName(name)
-        self.lib.insertByName(name, prepare_vba_source(vba_source))
+        self.lib.insertByName(name, source)
 
     def call(self, module: str, function: str, *args):
         script = self.provider.getScript(

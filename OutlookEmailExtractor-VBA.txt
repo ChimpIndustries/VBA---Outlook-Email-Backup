@@ -43,6 +43,10 @@
 '    Logs\Problems.log    only the warnings and errors, each naming its email
 '    _System\             the macro's own records (leave it alone)
 '
+'  You can reorganise Outlook whenever you like: emails that you move to other
+'  folders move in the backup too, at the next run.  (Emails you delete in
+'  Outlook stay in the backup, in the folder they were in.)
+'
 '  YOUR MAILBOX IS NEVER CHANGED.  This code only reads Outlook items and
 '  writes copies of them to disk.  It never calls Save, Delete, Move, Copy,
 '  Display or Send on a mailbox item and never sets any of its properties.
@@ -103,6 +107,7 @@ Private Const ONLY_OLDER_THAN_DAYS As Long = 0              ' email age limit: e
 Private Const ONLY_NEWER_THAN_DAYS As Long = 0              ' e.g. 3650 = only the last ten years (0 = off)
 Private Const SKIP_JUNK_AND_SYSTEM_FOLDERS As Boolean = True ' Junk Email, Sync Issues, Conflicts, RSS Feeds
 Private Const SKIP_FOLDER_NAMES As String = ""              ' more to skip, e.g. "Newsletters|Deleted Items"
+Private Const FOLLOW_MOVED_EMAILS As Boolean = True         ' an email moved to another folder in Outlook moves in the backup too
 
 ' --- Attachments -------------------------------------------------------------
 ' Every email's .msg copy and every attachment are always kept, in Email Files.
@@ -160,9 +165,10 @@ Private Const INDEX_FILE As String = "EmailIndex.tsv"
 Private Const INDEX_BACKUP_FILE As String = "EmailIndex (before the last run).tsv"
 Private Const PORTFOLIO_STATE_FILE As String = "Portfolio.txt"
 Private Const EML_TRIES_FILE As String = "EmlNotMade.txt"   ' in _System: .eml copies that failed
-Private Const EML_BUSY_FILE As String = "EmlInProgress.txt" ' in _System: the .eml copy being made
+Private Const EML_BUSY_FILE As String = "EmlInProgress.txt" ' in _System: the archived .msg that Outlook has open right now
 Private Const DIRECTION_FILE As String = "SentHints.txt"    ' in _System: what makes an email "Sent"
 Private Const SYNC_FILE As String = "SendReceive.txt"       ' in _System, only while Outlook is asked for new mail
+Private Const MOVES_FILE As String = "MovesInProgress.txt"  ' in _System: files being moved to another folder (see FollowMoves)
 Private Const PORTFOLIO_TEMP_DIR As String = "Portfolio being written"
 Private Const README_FILE As String = "READ ME - How to use this backup.txt"
 Private Const ATT_SUFFIX As String = " [attachments]"
@@ -258,6 +264,7 @@ Private Const PR_INTERNET_MESSAGE_ID As String = "http://schemas.microsoft.com/m
 Private Const PR_IN_REPLY_TO_ID As String = "http://schemas.microsoft.com/mapi/proptag/0x1042001F"
 Private Const PR_INTERNET_REFERENCES As String = "http://schemas.microsoft.com/mapi/proptag/0x1039001F"
 Private Const PR_SMTP_ADDRESS As String = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
+Private Const PR_SEARCH_KEY As String = "http://schemas.microsoft.com/mapi/proptag/0x300B0102"   ' Outlook's own key: a move keeps it
 Private Const MSGFLAG_SUBMIT As Long = 4             ' a message handed to Outlook to send
 Private Const SCAN_BATCH As Long = 250               ' table rows read at a time
 Private Const MAX_SCAN_FAILURES As Long = 3          ' unreadable table batches before a folder is gone through item by item
@@ -268,6 +275,9 @@ Private Const SYNC_QUIET_SECONDS As Long = 8         ' ... how long none may cha
 Private Const MAX_SYNC_SECONDS As Long = 180         ' ... and the longest wait
 Private Const OL_HEADER_ONLY As Long = 0             ' DownloadState: Outlook has not fetched the email itself yet
 Private Const OL_FOLDER_JUNK As Long = 23
+Private Const OL_FOLDER_DELETED As Long = 3
+Private Const MOVES_PER_PASS As Long = 500           ' emails compared, and moved in the backup, before the index is written
+Private Const NOT_MOVED As String = "-"              ' in mNewLike: compared with the archived emails, and none of them
 
 ' Word, Excel, PowerPoint
 Private Const WD_EXPORT_PDF As Long = 17
@@ -312,7 +322,9 @@ Private Const COL_ATT_PDFS As Long = 12              ' their PDF copies, in the 
 Private Const COL_PROBLEMS As Long = 13
 Private Const COL_EXPORTED As Long = 14
 Private Const COL_ENTRY_ID As Long = 15
-Private Const INDEX_COLUMNS As Long = 16
+Private Const COL_KEYS As Long = 16                  ' what tells it from others: see ItemKeys (it has no heading, so that
+                                                     ' earlier versions can still use the index - and their rows lack it)
+Private Const INDEX_COLUMNS As Long = 17
 
 Private Type MailInfo
     EntryID As String
@@ -332,6 +344,7 @@ Private Type MailInfo
     AttCount As Long
     AttNames As String          ' "a.docx; b.pdf"
     AttSummary As String        ' "a.docx (12 KB); b.pdf (3 KB)"
+    Keys As String              ' see ItemKeys
 End Type
 
 ' One email on its way through staging (Block 2) to Email Files (Block 3).
@@ -355,12 +368,14 @@ Private Type FolderJob
     StoreId As String
     RelFolder As String         ' mailbox\folder\subfolder ("" = a search folder: each email goes under its own)
     Label As String
+    InDeleted As Boolean        ' Deleted Items, or a folder inside it
     ItemByItem As Boolean       ' it gives no list: its items are opened one by one
     Items As Long               ' how many items it has, and of these ...
     Already As Long             ' ... in the backup already
     OutOfRange As Long          ' ... outside the age limits
     NewCount As Long            ' ... new: mNewIds(FirstNew) and the ones after it
     FirstNew As Long
+    Settled As Long             ' of the new ones: archived emails that were only moved (see FollowMoves)
 End Type
 
 ' One file that goes into the portfolio (Block 8).
@@ -409,6 +424,7 @@ Private mJobs() As FolderJob        ' what step 1 found, folder by folder
 Private mJobCount As Long
 Private mNewIds() As String         ' the EntryIDs of all new emails, and their dates
 Private mNewDates() As Date
+Private mNewLike() As String        ' ... and which archived emails each may be, moved in Outlook (their index lines)
 Private mNewCount As Long
 Private mListed As Boolean          ' step 1 was finished
 Private mOtherIds As Boolean        ' the lists of folders give other EntryIDs than the emails have themselves
@@ -417,6 +433,19 @@ Private mGone As Long               ' emails moved or deleted in Outlook while t
 Private mLeftOut As String          ' folders left out that have emails in them: "Junk Email (23)"
 Private mOldest As Date             ' the oldest email seen in step 1
 Private mSyncNote As String         ' what the summary says about mail that Outlook does not have (yet)
+Private mFingerprints As Object     ' date and subject of every archived email -> its index lines
+Private mMovedTo As Object          ' EntryID of an archived email -> the other folder it is in now
+Private mLookAlikes As Collection   ' new emails that may be archived ones, moved in Outlook (see FollowMoves)
+Private mNotMoved As Boolean        ' the email in hand is known to be none of them
+Private mInDeleted As Boolean       ' the folder in hand is Deleted Items, or inside it
+Private mStoreInHand As String      ' the StoreID of the mailbox or data file it is in
+Private mFoundAs As Object          ' index line of an archived email that was found under a new ID -> that ID
+Private mMoved As Long              ' emails moved in the backup in this run ...
+Private mBinned As Long             ' ... and archived emails found in Deleted Items, which stay where they are
+Private mPutAside As Long           ' look-alikes noticed when they were opened, not settled yet
+Private mToArchive As Collection    ' ... and those that are emails of their own, not archived yet
+Private mStuckFiles As Object       ' files of a failed move that could not be put back yet -> where they are (no more moves then)
+Private mStoreList As Collection    ' the open mailboxes and data files: name <TAB> StoreID
 Private mCopied As Long
 Private mSuccess As Long
 Private mPartial As Long
@@ -437,6 +466,7 @@ Private mEmlMade As Long           ' .eml copies made in this run
 Private mEmlFailed As Long
 Private mMyAddresses As Object     ' your own addresses, and ...
 Private mSentFolders As Object     ' ... the Sent Items folders: what makes an email "Sent"
+Private mSentEmails As Object      ' ... and sent ones moved out of there since (their fingerprints)
 Private mLastEmlWork As String     ' an .eml work folder Outlook still held, to be deleted later
 Private mFolderShortened As Object  ' folders whose names had to be shortened (logged once)
 Private mFolderRoom As Long         ' room for mailbox\folder\subfolder names (see FitRelFolder)
@@ -444,6 +474,7 @@ Private mRunLock As Object          ' the lock file, open while this run uses th
 Private mRedoRows As Object         ' EntryID -> index row of an email archived without a full PDF, to be made again
 Private mRedoneIds As Object        ' EntryIDs with more than one index row (made again): tidied at the end
 Private mRedone As Long
+Private mTakenNames As Object       ' the file names (without extension) of all emails in the index, even if the files are gone
 ' The progress window (a small, separate Word window)
 Private mProgressWord As Object
 Private mProgressDoc As Object
@@ -672,14 +703,28 @@ Private Function MakeBaseName(ByVal dirPath As String, info As MailInfo) As Stri
 
     candidate = stem
     n = 1
-    Do While mFso.FileExists(dirPath & "\" & candidate & ".msg") Or _
-             mFso.FileExists(dirPath & "\" & candidate & ".pdf") Or _
-             mFso.FolderExists(dirPath & "\" & candidate & ATT_SUFFIX)
+    Do While IsTakenName(dirPath & "\" & candidate)
         n = n + 1
         candidate = stem & " (" & n & ")"
     Loop
     MakeBaseName = candidate
 End Function
+
+' Are there files of this name (a path without extension) - or does the index
+' have it, although the files are not there now?  (You deleted them, say, or a
+' move that was cut short is still to be undone.)
+Private Function IsTakenName(ByVal pathStart As String) As Boolean
+    IsTakenName = mFso.FileExists(pathStart & ".msg") Or mFso.FileExists(pathStart & ".pdf") Or _
+                  mFso.FileExists(pathStart & ".eml") Or mFso.FolderExists(pathStart & ATT_SUFFIX)
+    If Not IsTakenName And Not mTakenNames Is Nothing Then IsTakenName = mTakenNames.Exists(RelativePath(pathStart))
+End Function
+
+' The index has an email with these files (cols: its row), so no other one gets their name.
+Private Sub TakeName(ByVal cols As Variant)
+    Dim stem As String
+    stem = EmailBase(cols)
+    If Len(stem) > 0 Then DictPut mTakenNames, stem, True
+End Sub
 
 ' The name part of MakeBaseName: stamp - sender - subject, cut down to fit `room`.
 Private Function FitBaseName(ByVal stamp As String, ByVal sender As String, ByVal subject As String, _
@@ -3626,7 +3671,9 @@ Private Sub WriteIndexRow(info As MailInfo, ByVal relFolder As String, txn As Em
     cols(COL_PROBLEMS) = IndexText(problems, MAX_INDEX_TEXT)
     cols(COL_EXPORTED) = IsoDateTime(Now)
     cols(COL_ENTRY_ID) = info.EntryID
+    cols(COL_KEYS) = info.Keys
     AppendIndexLine Join(cols, vbTab)
+    TakeName cols
 End Sub
 
 Private Function DictText(ByVal d As Object, ByVal key As String) As String
@@ -3668,7 +3715,7 @@ End Sub
 ' Makes sure the index exists in this tool's format, and learns which emails
 ' are already archived.
 Private Function OpenIndex() As Boolean
-    Dim ts As Object, rowText As String, cols As Variant, eid As String, header As String
+    Dim ts As Object, rowText As String, cols As Variant, eid As String, header As String, lineNo As Long, fp As String
 
     If mFso.FileExists(mIndexPath) Then                       ' (empty, or only the Unicode mark: never written to)
         If mFso.GetFile(mIndexPath).Size <= 2 Then mFso.DeleteFile mIndexPath, True
@@ -3705,14 +3752,25 @@ Private Function OpenIndex() As Boolean
     EndIndexWithNewline
     Set ts = mFso.OpenTextFile(mIndexPath, 1, False, -1)
     If Not ts.AtEndOfStream Then ts.SkipLine
+    lineNo = 1                                                ' (the header is line 1)
     Do Until ts.AtEndOfStream
         rowText = ts.ReadLine
+        lineNo = lineNo + 1
         cols = Split(rowText, vbTab)
         If UBound(cols) >= COL_ENTRY_ID Then
+            TakeName cols
             eid = CStr(cols(COL_ENTRY_ID))
             If Len(eid) > 0 Then
                 If mExported.Exists(eid) Then DictPut mRedoneIds, eid, True   ' two rows: tidied at the end of the run
-                DictPut mExported, eid, True
+                DictPut mExported, eid, FromIndexText(CStr(cols(COL_FOLDER)))   ' (the folder it is in, in the backup)
+                If FOLLOW_MOVED_EMAILS Then
+                    fp = MoveFingerprint(CStr(cols(COL_DATE)), CStr(cols(COL_SUBJECT)))
+                    If Not mFingerprints.Exists(fp) Then
+                        mFingerprints.Add fp, CStr(lineNo)
+                    ElseIf Len(CStr(mFingerprints.Item(fp))) < 400 Then      ' (some dozens of them will do)
+                        DictPut mFingerprints, fp, mFingerprints.Item(fp) & "," & lineNo
+                    End If
+                End If
                 ' an email archived without a PDF - or with only a simple one because Word
                 ' failed - gets one more go in a later run (see BeginRun)
                 If ((CStr(cols(COL_STATUS)) = "OriginalOnly" And Len(cols(COL_PDF)) = 0) Or _
@@ -3926,6 +3984,8 @@ Private Sub WriteBackupReadme()
     ts.WriteLine "    * Windows Search finds words in the PDFs and Office files (if this folder is not in your user"
     ts.WriteLine "      folder, add it under Indexing Options). Adobe Acrobat searches and indexes the PDFs: Edit >"
     ts.WriteLine "      Advanced Search > All PDF Documents in > choose this folder."
+    ts.WriteLine "    * If you move emails to other folders in Outlook, the next run moves their files here as well, and"
+    ts.WriteLine "      the portfolios show them there. Emails you delete in Outlook stay here."
     ts.WriteLine "    * To take an email out of the portfolios, delete its files here: the next run leaves it out,"
     ts.WriteLine "      and does not archive it again. Nothing here is ever changed in Outlook."
     ts.WriteLine ""
@@ -3940,7 +4000,8 @@ End Sub
 '  BLOCK 7 - MASTER ORCHESTRATION ENGINE
 '
 '  The macros, and the flow that connects the blocks:
-'     1 open the logs and the index      2 walk the Outlook folders and list what is new
+'     1 open the logs and the index      2 walk the Outlook folders and list what is new,
+'       and move what was moved in Outlook since
 '     3 filter emails by age             4 begin a staging transaction (Block 2)
 '     5 save the .msg, make the PDF (4)  6 save and convert the attachments (4)
 '     7 validate and flag (5)            8 commit to Email Files (3)
@@ -4382,19 +4443,22 @@ End Sub
 ' Deletes the files one index row names - inside Email Files only, and none
 ' of the files named in keep ("|path|path|").  Returns how many were removed.
 Private Function RemoveIndexedFiles(ByVal cols As Variant, ByVal keep As String) As Long
-    Dim parts As Variant, i As Long, rel As String, full As String
-    parts = Split(RowFileList(cols), "|")
-    For i = LBound(parts) To UBound(parts)
-        rel = Trim$(CStr(parts(i)))
+    Dim p As Variant, rel As String
+    For Each p In Split(RowFileList(cols), "|")
+        rel = Trim$(CStr(p))
         If Len(rel) > 0 And InStr(1, keep, "|" & rel & "|", vbTextCompare) = 0 Then
-            full = JournalFullPath(rel)
-            If IsInsideFolder(full, mFilesRoot) And InStr("\" & rel & "\", "\..\") = 0 Then
-                If mFso.FileExists(full) Then
-                    If RemoveArchivedFile(full) Then RemoveIndexedFiles = RemoveIndexedFiles + 1
-                End If
-            End If
+            If RemoveIndexedFile(rel) Then RemoveIndexedFiles = RemoveIndexedFiles + 1
         End If
     Next
+End Function
+
+' Deletes one archived file (if it is there): only ever one inside Email Files.
+Private Function RemoveIndexedFile(ByVal rel As String) As Boolean
+    Dim full As String
+    full = JournalFullPath(rel)
+    If IsInsideFolder(full, mFilesRoot) And InStr("\" & rel & "\", "\..\") = 0 Then
+        If mFso.FileExists(full) Then RemoveIndexedFile = RemoveArchivedFile(full)
+    End If
 End Function
 
 ' An email made again (it had no full PDF before): its earlier files go now, and
@@ -4416,11 +4480,13 @@ End Sub
 ' EntryIDs (an email made again has two).  (The index as it was before the
 ' run is kept in _System - see OpenIndex.)
 Private Sub DropOldIndexRows(ByVal ids As Object)
-    Dim ts As Object, tsOut As Object, rowText As String, cols As Variant, lastRow As Object
-    Dim n As Long, eid As String, tmpPath As String, errText As String
+    Dim ts As Object, tsOut As Object, rowText As String, cols As Variant, lastRow As Object, lastFiles As Object
+    Dim n As Long, eid As String, tmpPath As String, errText As String, surplus As Object, p As Variant, stays As Boolean
 
     On Error GoTo Failed
     Set lastRow = NewDictionary(vbBinaryCompare)
+    Set lastFiles = NewDictionary(vbBinaryCompare)
+    Set surplus = NewDictionary(vbTextCompare)                ' the files of the rows that go
     Set ts = mFso.OpenTextFile(mIndexPath, 1, False, -1)
     Do Until ts.AtEndOfStream
         rowText = ts.ReadLine
@@ -4428,7 +4494,15 @@ Private Sub DropOldIndexRows(ByVal ids As Object)
         cols = Split(rowText, vbTab)
         If UBound(cols) >= COL_ENTRY_ID Then
             eid = CStr(cols(COL_ENTRY_ID))
-            If ids.Exists(eid) Then DictPut lastRow, eid, n
+            If ids.Exists(eid) Then
+                If lastFiles.Exists(eid) Then
+                    For Each p In Split(CStr(lastFiles.Item(eid)), "|")
+                        If Len(CStr(p)) > 0 Then DictPut surplus, CStr(p), True
+                    Next
+                End If
+                DictPut lastRow, eid, n
+                DictPut lastFiles, eid, RowFileList(cols)
+            End If
         End If
     Loop
     ts.Close
@@ -4444,12 +4518,15 @@ Private Sub DropOldIndexRows(ByVal ids As Object)
         cols = Split(rowText, vbTab)
         eid = ""
         If UBound(cols) >= COL_ENTRY_ID Then eid = CStr(cols(COL_ENTRY_ID))
-        If Len(eid) = 0 Then
+        stays = (Len(eid) = 0 Or Not ids.Exists(eid))
+        If Not stays Then stays = (lastRow.Item(eid) = n)
+        If stays Then
             tsOut.WriteLine rowText
-        ElseIf Not ids.Exists(eid) Then
-            tsOut.WriteLine rowText
-        ElseIf lastRow.Item(eid) = n Then
-            tsOut.WriteLine rowText
+            If surplus.Count > 0 And UBound(cols) >= COL_ENTRY_ID Then   ' a file that a row still names stays
+                For Each p In Split(RowFileList(cols), "|")
+                    If surplus.Exists(CStr(p)) Then surplus.Remove CStr(p)
+                Next
+            End If
         End If
     Loop
     ts.Close
@@ -4457,6 +4534,9 @@ Private Sub DropOldIndexRows(ByVal ids As Object)
     Set ts = Nothing
     Set tsOut = Nothing
     ReplaceIndexFile
+    For Each p In surplus.Keys                                ' (they are gone already, unless a crash came first)
+        RemoveIndexedFile CStr(p)
+    Next
     LogInfo "Index tidied: " & ids.Count & " email(s) made again now have one row each."
     Exit Sub
 Failed:
@@ -4494,6 +4574,767 @@ Private Sub ReplaceIndexFile()
         Err.Raise ERR_APP, , "the tidied index could not be put in place"
     End If
     DeleteFileQuietly mIndexPath & ".old"
+End Sub
+
+'------------------------------------------------------------------------------
+'  Emails moved in Outlook
+'
+'  An email that was moved to another folder after it was archived, or whose
+'  folder was renamed, moves in the backup too: its files go to the folder of
+'  that name in Email Files, so the backup and both portfolios show your
+'  folders as they are now, with every email in them once.
+'  - In a data file (.pst), and when a folder is renamed, an email keeps its ID:
+'    step 1 sees it in another folder (NoteFolderSeen).
+'  - In an Exchange or Microsoft 365 mailbox a moved email gets a new ID, so it
+'    looks new.  If it has the date and subject of an archived email, the two
+'    are compared (SettleLookAlike).  They are one email if Outlook's own key or
+'    the message ID says so, and if Outlook has no email with the archived one's
+'    ID any more.  Otherwise - a copy, say, or if it cannot be told - it is
+'    archived as an email of its own.
+'  - An email you deleted (it is in Deleted Items now) stays in its folder in
+'    the backup.
+'  Every file move is written to _System\MovesInProgress.txt first, so that the
+'  next run can undo those a crash cut short (UndoUnfinishedMoves).
+'------------------------------------------------------------------------------
+
+' What a moved email has in common with its archived copy, for a quick first
+' look: its date to the second, and the start of its subject.
+Private Function MoveFingerprint(ByVal isoDate As String, ByVal subject As String) As String
+    MoveFingerprint = isoDate & "|" & Left$(FromIndexText(Replace(Replace(Replace(subject, vbTab, " "), vbCr, " "), vbLf, " ")), 60)
+End Function
+
+' The index lines of the archived emails with this date and subject, or "".
+' slack: that many seconds more or less will do, as the time in a folder's list
+' could be rounded (SettleLookAlike looks at the email's own).
+Private Function LookAlikesOf(ByVal d As Date, ByVal subject As String, ByVal slack As Long) As String
+    Dim n As Long, fp As String, found As String
+    If d = 0 Or mFingerprints.Count = 0 Then Exit Function
+    For n = -slack To slack
+        fp = MoveFingerprint(IsoDateTime(DateAdd("s", n, d)), subject)
+        If mFingerprints.Exists(fp) Then found = found & "," & CStr(mFingerprints.Item(fp))
+    Next
+    LookAlikesOf = Mid$(found, 2)
+End Function
+
+' An archived email was seen in relFolder.  Is that another folder than the one
+' it is in in the backup?  Not if only the mailbox has another name now, and not
+' if it is in its own folder as well (the same data file can be open twice).
+Private Sub NoteFolderSeen(ByVal eid As String, ByVal relFolder As String)
+    Dim before As String
+    If Not FOLLOW_MOVED_EMAILS Or mInDeleted Or Len(relFolder) = 0 Then Exit Sub
+    before = CStr(mExported.Item(eid))
+    If Len(before) = 0 Then Exit Sub                          ' (it was seen in its own folder already)
+    If StrComp(BelowTop(before), BelowTop(relFolder), vbTextCompare) = 0 Then
+        DictPut mExported, eid, ""
+        If mMovedTo.Exists(eid) Then mMovedTo.Remove eid
+    Else
+        DictPut mMovedTo, eid, relFolder
+    End If
+End Sub
+
+' "me@example.com\Inbox\Client A" -> "\Inbox\Client A"
+Private Function BelowTop(ByVal relFolder As String) As String
+    Dim p As Long
+    p = InStr(relFolder, "\")
+    If p > 0 Then BelowTop = Mid$(relFolder, p)
+End Function
+
+Private Function ItemStoreId(ByVal it As Object) As String
+    On Error Resume Next
+    ItemStoreId = CStr(it.Parent.StoreID)                     ' READ-ONLY
+    If Len(ItemStoreId) = 0 Then ItemStoreId = mStoreInHand   ' (it does not tell)
+End Function
+
+Private Function OpenItem(ByVal eid As String, ByVal storeId As String) As Object
+    On Error Resume Next
+    Set OpenItem = OutlookSession().GetItemFromID(eid, storeId)   ' READ-ONLY
+End Function
+
+' Settles all moves noticed so far.  Each is one line: its ID, StoreID and
+' folder now; the index lines to compare it with ("" = it kept its ID); its
+' number in mNewIds and its job (0 = noticed when it was opened); and "1" if it
+' is in Deleted Items.  stepNo: the step the progress window shows.
+Private Sub FollowMoves(ByVal stepNo As Long)
+    Dim batch As Collection, aside As Collection, v As Variant, i As Long, j As Long, n As Long, before As Long
+
+    If mCancel Then Exit Sub
+    n = mLookAlikes.Count + mMovedTo.Count
+    For j = 1 To mJobCount
+        For i = mJobs(j).FirstNew To mJobs(j).FirstNew + mJobs(j).NewCount - 1
+            If IsLookAlike(j, i) Then n = n + 1
+        Next
+    Next
+    If n = 0 Then Exit Sub
+
+    before = mMoved
+    mBinned = 0
+    mEmailText = ""
+    mWhereText = ""
+    CollectDirectionHints                                     ' (which emails are "Sent" now)
+    SetPhase stepNo, "Looking for emails that were moved in Outlook", n
+    LogInfo Format$(n, "#,##0") & " email(s) may be archived ones that were moved in Outlook since; they are compared."
+    Set batch = New Collection
+    Set aside = mLookAlikes
+    Set mLookAlikes = New Collection
+    For Each v In aside
+        TakeMove batch, CStr(v)
+    Next
+    For j = 1 To mJobCount
+        For i = mJobs(j).FirstNew To mJobs(j).FirstNew + mJobs(j).NewCount - 1
+            If IsLookAlike(j, i) Then
+                TakeMove batch, mNewIds(i) & vbTab & mJobs(j).StoreId & vbTab & mJobs(j).RelFolder & vbTab & _
+                                mNewLike(i) & vbTab & i & vbTab & j & vbTab & IIf(mJobs(j).InDeleted, "1", "")
+            End If
+        Next
+    Next
+    FollowBatch batch
+    If mPhaseDone + mMovedTo.Count > mPhaseTotal Then mPhaseTotal = mPhaseDone + mMovedTo.Count
+    For Each v In mMovedTo.Keys                               ' (and those the comparisons have just shown)
+        TakeMove batch, CStr(v) & vbTab & vbTab & CStr(mMovedTo.Item(v)) & vbTab & vbTab & "0" & vbTab & "0" & vbTab
+    Next
+    FollowBatch batch
+    mMovedTo.RemoveAll
+    mEmailText = ""
+    LogInfo "Moved in Outlook, and now in the backup too: " & Format$(mMoved - before, "#,##0") & " email(s)." & _
+            IIf(mBinned > 0, " In Deleted Items now, so they stay in their folders in the backup: " & _
+            Format$(mBinned, "#,##0") & ".", "")
+End Sub
+
+' Is number i of the listed emails (in job j) still to be compared with archived ones?
+Private Function IsLookAlike(ByVal j As Long, ByVal i As Long) As Boolean
+    IsLookAlike = (Len(mNewLike(i)) > 0 And mNewLike(i) <> NOT_MOVED And Not mJobs(j).ItemByItem)
+End Function
+
+Private Sub TakeMove(batch As Collection, ByVal entry As String)
+    batch.Add entry
+    If batch.Count >= MOVES_PER_PASS Then FollowBatch batch
+End Sub
+
+' Settles some of them, and writes the index once.  Empties batch.
+Private Sub FollowBatch(batch As Collection)
+    Dim wanted As Object, byLine As Object, lineOf As Object, newRows As Object, known As Object
+    Dim entry As Variant, f As Variant, c As Variant, before As Long, errText As String
+
+    If mCancel Or batch.Count = 0 Then GoTo Done
+    before = mMoved
+    Set wanted = NewDictionary(vbBinaryCompare)               ' the index lines, or IDs, this is about
+    For Each entry In batch
+        f = Split(CStr(entry), vbTab)
+        If Len(CStr(f(3))) = 0 Then
+            DictPut wanted, "ID " & CStr(f(0)), True
+        Else
+            For Each c In Split(CStr(f(3)), ",")
+                DictPut wanted, CStr(c), True
+            Next
+        End If
+    Next
+    Set byLine = NewDictionary(vbBinaryCompare)               ' index line -> its text
+    Set lineOf = NewDictionary(vbBinaryCompare)               ' ID -> index line
+    On Error GoTo Unread
+    ReadIndexLines wanted, byLine, lineOf
+SettleThem:
+    On Error GoTo 0
+    Set known = NewDictionary(vbBinaryCompare)                ' index line -> what tells that email from others
+    Set newRows = NewDictionary(vbBinaryCompare)              ' index line -> what it becomes
+    For Each entry In batch
+        If StopRequested() Then Exit For
+        SettleMove CStr(entry), byLine, lineOf, known, newRows
+        mEmailRef = ""
+        PhaseDone mPhaseDone + 1
+    Next
+    If newRows.Count > 0 Then
+        If RewriteIndexRows(newRows) Then
+            MoveEmlTries byLine, newRows
+        Else                                                  ' (the index still has the old places: back they go)
+            UndoUnfinishedMoves
+            mMoved = before
+        End If
+    End If
+    If mStuckFiles.Count = 0 Then CloseMovesJournal           ' (the index has the new places now)
+    ArchivePutAside
+Done:
+    Set batch = New Collection
+    Exit Sub
+
+Unread:
+    errText = Err.Description
+    LogError "The index could not be read to see which emails were moved in Outlook: " & errText & ". The next run tries again."
+    Resume SettleThem
+End Sub
+
+' Settles one of them.  If it cannot be told whether an email was moved, it is
+' archived as a new one: better twice in the backup than not at all.
+Private Sub SettleMove(ByVal entry As String, ByVal byLine As Object, ByVal lineOf As Object, ByVal known As Object, _
+                       ByVal newRows As Object)
+    Dim f As Variant, lineNo As String, errText As String
+
+    f = Split(entry, vbTab)
+    If Len(CStr(f(3))) > 0 And CLng(f(4)) = 0 Then mPutAside = mPutAside - 1
+    On Error GoTo Failed
+    If Len(CStr(f(3))) > 0 Then
+        SettleLookAlike f, byLine, known, newRows
+    ElseIf lineOf.Exists(CStr(f(0))) Then
+        lineNo = CStr(lineOf.Item(CStr(f(0))))
+        If Not newRows.Exists(lineNo) Then MoveArchived lineNo, byLine, CStr(f(2)), CStr(f(0)), newRows
+    End If
+    Exit Sub
+
+Failed:
+    errText = Err.Description
+    Resume GoOn
+GoOn:
+    On Error GoTo 0
+    LogWarn "It could not be told whether an email in " & CStr(f(2)) & " is an archived one that was moved in Outlook (" & _
+            errText & ")" & IIf(Len(CStr(f(3))) > 0, ", so it is archived as a new one.", "; the next run tries again.")
+    If Len(CStr(f(3))) > 0 Then ArchiveAsNew f, CStr(f(2))
+End Sub
+
+' An email that is none of the archived ones: step 2 archives it, or ArchivePutAside if step 2 is over.
+Private Sub ArchiveAsNew(ByVal f As Variant, ByVal rel As String)
+    If CLng(f(4)) > 0 Then
+        mNewLike(CLng(f(4))) = NOT_MOVED
+    Else
+        mToArchive.Add CStr(f(0)) & vbTab & CStr(f(1)) & vbTab & rel
+        mPutAside = mPutAside + 1
+    End If
+End Sub
+
+' Archives those emails - only once the index has the moves: they may get file
+' names that moved emails had.
+Private Sub ArchivePutAside()
+    Dim todo As Collection, entry As Variant, f As Variant, it As Object
+    Set todo = mToArchive
+    Set mToArchive = New Collection
+    For Each entry In todo
+        If StopRequested() Then Exit For                      ' (the next run meets them again)
+        f = Split(CStr(entry), vbTab)
+        mPutAside = mPutAside - 1
+        Set it = OpenItem(CStr(f(0)), CStr(f(1)))
+        If it Is Nothing Then
+            mGone = mGone + 1
+        Else
+            mNotMoved = True
+            ProcessItem it, CStr(f(2))
+            mNotMoved = False
+        End If
+    Next
+End Sub
+
+Private Sub ReadIndexLines(ByVal wanted As Object, ByVal byLine As Object, ByVal lineOf As Object)
+    Dim ts As Object, rowText As String, cols As Variant, eid As String, n As Long
+    Set ts = mFso.OpenTextFile(mIndexPath, 1, False, -1)
+    Do Until ts.AtEndOfStream
+        rowText = ts.ReadLine
+        n = n + 1                                             ' (the header is line 1, as in OpenIndex)
+        cols = Split(rowText, vbTab)
+        If n > 1 And UBound(cols) >= COL_ENTRY_ID Then
+            eid = CStr(cols(COL_ENTRY_ID))
+            If wanted.Exists("ID " & eid) Then
+                DictPut lineOf, eid, CStr(n)
+                DictPut byLine, CStr(n), rowText
+            ElseIf wanted.Exists(CStr(n)) Then
+                DictPut byLine, CStr(n), rowText
+            End If
+        End If
+    Loop
+    ts.Close
+End Sub
+
+' A new email with the date and subject of an archived one (f: see FollowMoves):
+' the same email, moved in Outlook, or an email of its own?
+Private Sub SettleLookAlike(ByVal f As Variant, ByVal byLine As Object, ByVal known As Object, ByVal newRows As Object)
+    Dim it As Object, ownId As String, rel As String, leftOut As Boolean, c As Variant, cols As Variant
+    Dim keys As String, score As Long, best As Long, hit As String, i As Long, j As Long, when As String
+    Dim pass As Long, was As String
+
+    i = CLng(f(4))
+    j = CLng(f(5))
+    Set it = OpenItem(CStr(f(0)), CStr(f(1)))
+    If it Is Nothing Then                                     ' (step 2 says why it cannot be opened)
+        If i = 0 Then mGone = mGone + 1
+        Exit Sub
+    End If
+    ownId = CStr(GetProp(it, "EntryID", CStr(f(0))))          ' READ-ONLY
+    NoteOtherIds CStr(f(0)), ownId
+    rel = CStr(f(2))
+    mInDeleted = (CStr(f(6)) = "1")
+    If Len(rel) = 0 Then rel = ItemFolderRelPath(it, leftOut) ' (a search folder: the email's own folder)
+    If Len(rel) = 0 Then Exit Sub
+
+    If mExported.Exists(ownId) Then                           ' the folder's list gave another ID than the email has
+        NoteFolderSeen ownId, rel
+    ElseIf mRedoRows.Exists(ownId) Then                       ' (likewise, and it is to be made again: step 2 does that)
+        ArchiveAsNew f, rel
+        Exit Sub
+    Else
+        SetStep "Comparing an email with the archived one it may be"
+        keys = ItemKeys(it)                                   ' READ-ONLY
+        when = IsoDateTime(ItemDateOf(it))
+        For pass = 1 To 2                                     ' (1: those of the same folder - then nothing has to move)
+            For Each c In Split(CStr(f(3)), ",")
+                If best < 2 And byLine.Exists(CStr(c)) And Not newRows.Exists(CStr(c)) And Not IsAnother(CStr(c), ownId) Then
+                    cols = Split(CStr(byLine.Item(CStr(c))), vbTab)
+                    was = FromIndexText(CStr(cols(COL_FOLDER)))
+                    score = 0
+                    If CStr(cols(COL_DATE)) = when And (StrComp(was, rel, vbTextCompare) = 0) = (pass = 1) Then
+                        If Not known.Exists(CStr(c)) Then DictPut known, CStr(c), KeysOfArchived(cols)
+                        score = SameEmail(keys, CStr(known.Item(CStr(c))))
+                    End If
+                    If score > best Then
+                        If Not MayStillBeThere(CStr(cols(COL_ENTRY_ID)), CStr(f(1)), was, ownId) Then
+                            best = score
+                            hit = CStr(c)
+                        End If
+                    End If
+                End If
+            Next
+        Next
+        If best = 0 Then                                      ' an email of its own
+            ArchiveAsNew f, rel
+            Exit Sub
+        End If
+        If mInDeleted Then                                    ' deleted in Outlook: it stays where it is in the backup
+            cols = Split(CStr(byLine.Item(hit)), vbTab)
+            rel = FromIndexText(CStr(cols(COL_FOLDER)))
+            mBinned = mBinned + 1
+        End If
+        MoveArchived hit, byLine, rel, ownId, newRows
+    End If
+    mAlready = mAlready + 1                                   ' it is in the backup already
+    If i > 0 Then
+        mNewIds(i) = ""
+        mNewLike(i) = NOT_MOVED
+        mJobs(j).Settled = mJobs(j).Settled + 1
+        mJobs(j).Already = mJobs(j).Already + 1
+    End If
+End Sub
+
+' Was the archived email with this index line found in this run already, and it
+' is not the one with this ID?  (Its row can be as it was: if its files could not
+' be moved, say.)
+Private Function IsAnother(ByVal lineNo As String, ByVal eid As String) As Boolean
+    If mFoundAs.Exists(lineNo) Then IsAnother = (CStr(mFoundAs.Item(lineNo)) <> eid)
+End Function
+
+' Moves an archived email (index line lineNo) to the folder newRel of the backup.
+Private Sub MoveArchived(ByVal lineNo As String, ByVal byLine As Object, ByVal newRel As String, ByVal newEid As String, _
+                         ByVal newRows As Object)
+    Dim cols As Variant, oldRel As String, oldEid As String, newRow As String, info As MailInfo
+
+    cols = Split(CStr(byLine.Item(lineNo)), vbTab)
+    oldRel = FromIndexText(CStr(cols(COL_FOLDER)))
+    oldEid = CStr(cols(COL_ENTRY_ID))
+    InfoOfRow cols, info
+    SetEmail info
+    mEmailRef = EmailDescription(info, oldRel)
+    DictPut mFoundAs, lineNo, newEid
+    SetStep "Moving its files to " & Replace(newRel, "\", " \ ")
+    newRow = RelocateEmail(CStr(byLine.Item(lineNo)), newRel, newEid)
+    If Len(newRow) = 0 Then Exit Sub                          ' (the next run tries again)
+    DictPut newRows, lineNo, newRow
+    TakeName Split(newRow, vbTab)
+    If mExported.Exists(oldEid) Then mExported.Remove oldEid
+    DictPut mExported, newEid, newRel
+    If StrComp(oldRel, newRel, vbTextCompare) <> 0 Then
+        mMoved = mMoved + 1
+        KeepSent cols, Split(newRow, vbTab)
+        LogInfo "Moved, as in Outlook, from " & oldRel & " to " & newRel
+    End If
+End Sub
+
+' Moves an archived email's files (rowText: its index row) to the Email Files
+' folder of newRel, and returns its row as it is then - or "" if they could not
+' be moved; then they are back where they were.
+Private Function RelocateEmail(ByVal rowText As String, ByVal newRel As String, ByVal newEid As String) As String
+    Dim cols As Variant, oldBase As String, newBase As String, files As Collection, p As Variant, rel As String
+    Dim text As String, target As String, i As Long, n As Long, errText As String
+
+    cols = Split(rowText, vbTab)
+    oldBase = EmailBase(cols)
+    Set files = New Collection
+    If Len(oldBase) > 0 And StrComp(newRel, FromIndexText(CStr(cols(COL_FOLDER))), vbTextCompare) <> 0 Then
+        If mStuckFiles.Count > 0 Then Exit Function
+        For Each p In Split(RowFileList(cols), "|")
+            rel = Trim$(CStr(p))
+            If Len(rel) > 0 And StrComp(Left$(rel, Len(oldBase)), oldBase, vbTextCompare) = 0 Then
+                If mFso.FileExists(JournalFullPath(rel)) Then files.Add rel
+            End If
+        Next
+    End If
+    If files.Count > 0 Then
+        newBase = FreeBaseIn(newRel, cols)
+        For Each p In files
+            If Len(JournalFullPath(newBase & Mid$(CStr(p), Len(oldBase) + 1))) > MAX_PATH_CHARS Then newBase = ""
+            If Len(newBase) = 0 Then Exit For
+        Next
+        If Len(newBase) = 0 Then
+            LogWarn "Moved in Outlook to " & newRel & ". The portfolios show it there, but its files stay in " & _
+                    mFso.GetParentFolderName(oldBase) & ", as their paths would be too long for Windows in the new folder."
+        End If
+    End If
+    If Len(newBase) = 0 Then                                  ' nothing to move: only its ID or its folder is new
+        RelocateEmail = MovedRow(rowText, "", "", newRel, newEid)
+        Exit Function
+    End If
+
+    rel = CStr(files.Item(1))
+    text = "#" & vbTab & newEid & vbTab & newBase & Mid$(rel, Len(oldBase) + 1)
+    For Each p In files
+        text = text & vbCrLf & CStr(p) & vbTab & newBase & Mid$(CStr(p), Len(oldBase) + 1)
+    Next
+    On Error GoTo MoveFailed
+    AppendUnicodeLines mSystemDir & "\" & MOVES_FILE, text
+    For Each p In files
+        target = JournalFullPath(newBase & Mid$(CStr(p), Len(oldBase) + 1))
+        EnsurePathExists mFso.GetParentFolderName(target)
+        mFso.MoveFile JournalFullPath(CStr(p)), target
+    Next
+    On Error GoTo 0
+    RemoveEmptyFolders JournalFullPath(oldBase & ATT_SUFFIX)
+    RelocateEmail = MovedRow(rowText, oldBase, newBase, newRel, newEid)
+    Exit Function
+
+MoveFailed:
+    errText = Err.Description
+    Resume UndoIt
+UndoIt:
+    On Error GoTo 0
+    For i = files.Count To 1 Step -1                          ' the ones moved go back, last first
+        rel = CStr(files.Item(i))
+        target = newBase & Mid$(rel, Len(oldBase) + 1)
+        If Not PutBackFile(rel, target, n) Then DictPut mStuckFiles, rel, target
+    Next
+    RelocateEmail = ""
+    LogWarn "Moved in Outlook to " & newRel & ", but its files could not be moved there yet (" & errText & "). They stay " & _
+            "where they were until the next run" & _
+            IIf(mStuckFiles.Count > 0, ", which also puts back those already moved", "") & "."
+End Function
+
+' The start of every file name of an archived email: Email Files\<folder>\<date - sender - subject>.
+Private Function EmailBase(ByVal cols As Variant) As String
+    Dim rel As String, parts As Variant
+    rel = FromIndexText(CStr(cols(COL_MSG)))
+    If Len(rel) = 0 Then rel = FromIndexText(CStr(cols(COL_PDF)))
+    If Len(rel) > 4 Then
+        EmailBase = Left$(rel, Len(rel) - 4)                  ' (without .msg or .pdf)
+        Exit Function
+    End If
+    parts = Split(FromIndexText(CStr(cols(COL_ATT_FILES))), "|")
+    If UBound(parts) < 0 Then Exit Function
+    rel = mFso.GetParentFolderName(CStr(parts(0)))
+    If Right$(rel, Len(ATT_SUFFIX)) = ATT_SUFFIX Then EmailBase = Left$(rel, Len(rel) - Len(ATT_SUFFIX))
+End Function
+
+' A free name for an archived email in another folder, as if it was archived
+' there now ("" if the path would be too long for Windows).
+Private Function FreeBaseIn(ByVal relFolder As String, ByVal cols As Variant) As String
+    Dim info As MailInfo, dirPath As String
+    On Error GoTo Done
+    InfoOfRow cols, info
+    dirPath = FilesFolderPath(relFolder)
+    FreeBaseIn = RelativePath(dirPath & "\" & MakeBaseName(dirPath, info))
+Done:
+End Function
+
+' An index row with its new folder and ID, and its files at their new place.
+Private Function MovedRow(ByVal rowText As String, ByVal oldBase As String, ByVal newBase As String, _
+                          ByVal newRel As String, ByVal newEid As String) As String
+    Dim cols As Variant, c As Variant, parts As Variant, i As Long
+    cols = Split(rowText, vbTab)
+    cols(COL_FOLDER) = IndexText(newRel, 32000)
+    cols(COL_ENTRY_ID) = newEid
+    If Len(oldBase) > 0 Then
+        For Each c In Array(COL_PDF, COL_MSG, COL_ATT_FILES, COL_ATT_PDFS)
+            parts = Split(FromIndexText(CStr(cols(c))), "|")
+            For i = LBound(parts) To UBound(parts)
+                If StrComp(Left$(CStr(parts(i)), Len(oldBase)), oldBase, vbTextCompare) = 0 Then
+                    parts(i) = newBase & Mid$(CStr(parts(i)), Len(oldBase) + 1)
+                End If
+            Next
+            cols(c) = IndexText(Join(parts, "|"), 32000)
+        Next
+    End If
+    MovedRow = Join(cols, vbTab)
+End Function
+
+' The index with the given lines (by number) replaced.  True when it is in place.
+Private Function RewriteIndexRows(ByVal newRows As Object) As Boolean
+    Dim ts As Object, tsOut As Object, rowText As String, n As Long, errText As String
+
+    On Error GoTo Failed
+    Set ts = mFso.OpenTextFile(mIndexPath, 1, False, -1)
+    Set tsOut = mFso.CreateTextFile(mIndexPath & ".new", True, True)
+    Do Until ts.AtEndOfStream
+        rowText = ts.ReadLine
+        n = n + 1
+        If newRows.Exists(CStr(n)) Then rowText = CStr(newRows.Item(CStr(n)))
+        tsOut.WriteLine rowText
+    Loop
+    ts.Close
+    tsOut.Close
+    Set ts = Nothing
+    Set tsOut = Nothing
+    ReplaceIndexFile
+    RewriteIndexRows = True
+    On Error Resume Next                                      ' (its spare copy must name the new places too)
+    mFso.CopyFile mIndexPath, mSystemDir & "\" & INDEX_BACKUP_FILE, True
+    Exit Function
+
+Failed:
+    errText = Err.Description
+    Resume CleanUp
+CleanUp:
+    On Error Resume Next
+    If Not ts Is Nothing Then ts.Close
+    If Not tsOut Is Nothing Then tsOut.Close
+    If mFso.FileExists(mIndexPath) Then DeleteFileQuietly mIndexPath & ".new"
+    LogWarn "The index could not be updated with the emails moved in Outlook (" & errText & "). Their files go back, " & _
+            "and the next run moves them again."
+End Function
+
+' A run stopped while it moved the files of emails moved in Outlook, before the
+' index was written: the files of each email the index does not have at the new
+' place go back to the old one.  (They are moved again when the run gets there.)
+Private Sub UndoUnfinishedMoves()
+    Dim journal As String, text As String, lines As Variant, i As Long, j As Long, f As Variant, n As Long
+    Dim groups As Collection, cur As String, g As Variant, parts As Variant, inIndex As Object, ts As Object
+    Dim cols As Variant, p As Variant, eid As String, errText As String
+
+    journal = mSystemDir & "\" & MOVES_FILE
+    If Not mFso.FileExists(journal) Then Exit Sub
+    On Error GoTo Failed
+    If Not ReadUnicodeText(journal, text) Then Err.Raise ERR_APP, , "it cannot be read"
+    lines = Split(Replace(text, vbCrLf, vbLf), vbLf)
+    Set groups = New Collection                               ' per email: its ID and first file's new place, then its moves
+    Set inIndex = NewDictionary(vbTextCompare)                ' that ID and place -> does the index have them?
+    For i = LBound(lines) To UBound(lines)
+        f = Split(CStr(lines(i)), vbTab)
+        If UBound(f) = 2 Then
+            If Len(cur) > 0 Then groups.Add cur
+            cur = CStr(f(1)) & vbTab & CStr(f(2))
+            DictPut inIndex, cur, False
+        ElseIf UBound(f) = 1 And Len(cur) > 0 Then
+            cur = cur & vbLf & CStr(lines(i))
+        End If
+    Next
+    If Len(cur) > 0 Then groups.Add cur
+
+    Set ts = mFso.OpenTextFile(mIndexPath, 1, False, -1)
+    Do Until ts.AtEndOfStream
+        cols = Split(ts.ReadLine, vbTab)
+        If UBound(cols) >= COL_ENTRY_ID Then
+            eid = CStr(cols(COL_ENTRY_ID))
+            For Each p In Split(RowFileList(cols), "|")
+                If inIndex.Exists(eid & vbTab & CStr(p)) Then DictPut inIndex, eid & vbTab & CStr(p), True
+            Next
+        End If
+    Loop
+    ts.Close
+    Set ts = Nothing
+
+    For i = groups.Count To 1 Step -1                         ' (last move first)
+        parts = Split(CStr(groups.Item(i)), vbLf)
+        If Not CBool(inIndex.Item(CStr(parts(0)))) Then
+            For j = UBound(parts) To 1 Step -1
+                f = Split(CStr(parts(j)), vbTab)
+                If Not PutBackFile(CStr(f(0)), CStr(f(1)), n) Then DictPut mStuckFiles, CStr(f(0)), CStr(f(1))
+            Next
+        End If
+    Next
+    If n > 0 Then
+        LogWarn n & " file(s) that were being moved in " & FILES_DIR & ", for emails moved in Outlook, are back where the " & _
+                "index has them, as that was cut short. They are moved again."
+    End If
+    If mStuckFiles.Count > 0 Then Err.Raise ERR_APP, , "some files could not be put back (are they open in another program?)"
+    CloseMovesJournal
+    Exit Sub
+
+Failed:
+    errText = Err.Description
+    Resume NotAll
+NotAll:
+    On Error Resume Next
+    If Not ts Is Nothing Then ts.Close
+    If mStuckFiles.Count = 0 Then DictPut mStuckFiles, MOVES_FILE, ""   ' (so no more emails are moved in this run)
+    LogError "Moves in " & FILES_DIR & " that were cut short could not all be undone yet (" & SYSTEM_DIR & "\" & _
+             MOVES_FILE & "): " & errText & ". The next run tries again; until then no more emails are moved."
+End Sub
+
+' All moves in the journal are settled.  If it cannot be deleted now, no more
+' emails are moved in this run: with their moves added to it, the next run could
+' not tell which ones to undo.
+Private Sub CloseMovesJournal()
+    DeleteFileQuietly mSystemDir & "\" & MOVES_FILE
+    If Not mFso.FileExists(mSystemDir & "\" & MOVES_FILE) Then Exit Sub
+    DictPut mStuckFiles, MOVES_FILE, ""
+    LogWarn SYSTEM_DIR & "\" & MOVES_FILE & " could not be deleted (is it open in another program?), so no more emails are " & _
+            "moved in this run. The next run goes on."
+End Sub
+
+' One file of an unfinished move goes back.  True if it is where the index has
+' it.  (There is a file at both places if another email's got the name since; if
+' that one could not go back, neither can this.)
+Private Function PutBackFile(ByVal oldRel As String, ByVal newRel As String, n As Long) As Boolean
+    Dim oldFull As String, newFull As String
+    oldFull = JournalFullPath(oldRel)
+    newFull = JournalFullPath(newRel)
+    On Error Resume Next
+    If mFso.FileExists(newFull) And Not mFso.FileExists(oldFull) Then
+        EnsurePathExists mFso.GetParentFolderName(oldFull)
+        Err.Clear
+        mFso.MoveFile newFull, oldFull
+        If Err.Number = 0 Then n = n + 1
+    End If
+    RemoveEmptyFolders mFso.GetParentFolderName(newFull)
+    PutBackFile = Not mFso.FileExists(newFull) Or (mFso.FileExists(oldFull) And mStuckFiles.Count = 0)
+End Function
+
+' Deletes a folder, and the ones above it up to Email Files, while they hold no files.
+Private Sub RemoveEmptyFolders(ByVal folder As String)
+    On Error GoTo Done
+    Do While IsInsideFolder(folder, mFilesRoot)
+        If mFso.FolderExists(folder) Then
+            If FolderHasFiles(folder) Then Exit Do            ' (also if it cannot be read)
+            mFso.DeleteFolder folder, True
+        End If
+        folder = mFso.GetParentFolderName(folder)
+    Loop
+Done:
+End Sub
+
+Private Sub AppendUnicodeLines(ByVal path As String, ByVal text As String)
+    Dim ts As Object
+    Set ts = mFso.OpenTextFile(path, 8, True, -1)             ' 8 = append, -1 = Unicode
+    ts.WriteLine text
+    ts.Close
+End Sub
+
+' What tells an email from others: Outlook's own key as hex (a move keeps it,
+' and a copy gets the same one), a space, and its internet message ID.  (An
+' email may lack either.)
+Private Function ItemKeys(ByVal it As Object) As String
+    Dim v As Variant, i As Long, key As String
+    On Error Resume Next
+    v = it.PropertyAccessor.GetProperty(PR_SEARCH_KEY)        ' READ-ONLY
+    If Err.Number = 0 And IsArray(v) Then
+        For i = LBound(v) To UBound(v)
+            key = key & Right$("0" & Hex$(CLng(v(i)) And 255), 2)
+        Next
+    End If
+    On Error GoTo 0
+    ItemKeys = key & " " & LCase$(Trim$(IndexText(ItemTextProperty(it, PR_INTERNET_MESSAGE_ID), MAX_INDEX_TEXT)))
+End Function
+
+' Do two such texts belong to one email, or to copies of it?  2 = yes, by
+' Outlook's own key; 1 = yes, by the message ID; 0 = no, or it cannot be told -
+' the same second, sender and subject are not enough: two reports of a machine
+' can have those.
+Private Function SameEmail(ByVal one As String, ByVal other As String) As Long
+    Dim a As Variant, b As Variant
+    a = Split(one & " ", " ", 2)
+    b = Split(other & " ", " ", 2)
+    If Len(Trim$(CStr(a(1)))) > 0 And Len(Trim$(CStr(b(1)))) > 0 Then
+        If CStr(a(1)) <> CStr(b(1)) Then Exit Function
+        SameEmail = 1
+    End If
+    If Len(CStr(a(0))) > 0 And CStr(a(0)) = CStr(b(0)) Then SameEmail = 2
+End Function
+
+' What tells an archived email from others (cols: its index row), as it was
+' noted when it was archived - or, if an earlier version of this macro did that,
+' from its .msg copy.  Nothing if that is gone, and if Outlook could not open it
+' before or stopped while it had it open (see CountOpenWhenStopped).
+Private Function KeysOfArchived(ByVal cols As Variant) As String
+    Dim msgRel As String, full As String, sh As Object, work As String
+
+    If UBound(cols) >= COL_KEYS Then KeysOfArchived = CStr(cols(COL_KEYS))
+    If Len(Trim$(KeysOfArchived)) > 0 Then Exit Function
+    msgRel = FromIndexText(CStr(cols(COL_MSG)))
+    If Len(msgRel) = 0 Then Exit Function
+    full = JournalFullPath(msgRel)
+    If mStuckFiles.Exists(msgRel) Then full = JournalFullPath(CStr(mStuckFiles.Item(msgRel)))   ' (where a move left it)
+    If Not mFso.FileExists(full) Then Exit Function
+    If LoadEmlTries().Exists(msgRel) Then Exit Function
+    On Error GoTo Failed
+    WriteUnicodeText mSystemDir & "\" & EML_BUSY_FILE, msgRel
+    work = NewAsciiWorkFolder()
+    mFso.CopyFile full, work & "\email.msg", True
+    Set sh = OutlookSession().OpenSharedItem(work & "\email.msg")   ' READ-ONLY: a copy of the archived file
+    If Len(mLastEmlWork) > 0 Then                             ' (Outlook lets go of the file it opened before)
+        DeleteFolderQuietly mLastEmlWork
+        If Not mFso.FolderExists(mLastEmlWork) Then mLastEmlWork = ""
+    End If
+    KeysOfArchived = ItemKeys(sh)
+CleanUp:
+    On Error Resume Next
+    If Not sh Is Nothing Then sh.Close OL_DISCARD
+    Set sh = Nothing
+    If Len(work) > 0 Then
+        DeleteFolderQuietly work
+        If mFso.FolderExists(work) Then mLastEmlWork = work
+    End If
+    DeleteFileQuietly mSystemDir & "\" & EML_BUSY_FILE
+    Exit Function
+Failed:
+    LogInfo "An archived .msg copy could not be opened to compare it (" & Err.Description & "): " & msgRel
+    Resume CleanUp
+End Function
+
+' May Outlook still have the item with this ID, so that an email that looks the
+' same is only a copy?  storeId and newEid: that one's; oldRel: the folder this one
+' was archived from.  Yes, too, if its mailbox or data file is not open now.
+Private Function MayStillBeThere(ByVal eid As String, ByVal storeId As String, ByVal oldRel As String, _
+                                 ByVal newEid As String) As Boolean
+    Dim st As Object, s As Variant, f As Variant, topName As String, isOpen As Boolean
+
+    If mStoreList Is Nothing Then
+        Set mStoreList = New Collection
+        On Error Resume Next
+        For Each st In OutlookSession().Stores                ' READ-ONLY
+            topName = ""
+            topName = FolderRelPath(st.GetRootFolder())       ' READ-ONLY
+            If Len(topName) > 0 Then mStoreList.Add topName & vbTab & CStr(st.StoreID)   ' READ-ONLY
+        Next
+        On Error GoTo 0
+    End If
+    MayStillBeThere = True
+    If OpensAnother(eid, storeId, newEid) Then Exit Function
+    topName = CStr(Split(oldRel & "\", "\")(0))
+    For Each s In mStoreList
+        f = Split(CStr(s), vbTab)
+        If StrComp(CStr(f(0)), topName, vbTextCompare) = 0 Then
+            isOpen = True
+            If CStr(f(1)) <> storeId Then
+                If OpensAnother(eid, CStr(f(1)), newEid) Then Exit Function
+            End If
+        End If
+    Next
+    MayStillBeThere = Not isOpen
+End Function
+
+' Does this ID open an email other than the one with newEid?  (Outlook could
+' still find a moved email by the ID it had.)
+Private Function OpensAnother(ByVal eid As String, ByVal storeId As String, ByVal newEid As String) As Boolean
+    Dim it As Object
+    Set it = OpenItem(eid, storeId)
+    If Not it Is Nothing Then OpensAnother = (CStr(GetProp(it, "EntryID", "")) <> newEid)     ' READ-ONLY
+End Function
+
+' The note that an email's .eml copy could not be made goes along when its files move.
+Private Sub MoveEmlTries(ByVal byLine As Object, ByVal newRows As Object)
+    Dim tries As Object, k As Variant, was As String, isNow As String, changed As Boolean
+    Set tries = LoadEmlTries()
+    If tries.Count = 0 Then Exit Sub
+    For Each k In newRows.Keys
+        was = FromIndexText(CStr(Split(CStr(byLine.Item(k)), vbTab)(COL_MSG)))
+        isNow = FromIndexText(CStr(Split(CStr(newRows.Item(k)), vbTab)(COL_MSG)))
+        If StrComp(was, isNow, vbTextCompare) <> 0 And tries.Exists(was) Then
+            DictPut tries, isNow, tries.Item(was)
+            tries.Remove was
+            changed = True
+        End If
+    Next
+    If changed Then SaveEmlTries tries
 End Sub
 
 '------------------------------------------------------------------------------
@@ -4547,7 +5388,7 @@ End Sub
 
 Private Sub InitState()
     Set mFso = NewObject("Scripting.FileSystemObject")
-    Set mExported = NewDictionary(vbBinaryCompare)
+    ForgetIndex
     Set mSpecialFolders = NewDictionary(vbTextCompare)
     mCancel = False
     mWasStopped = False
@@ -4557,8 +5398,6 @@ Private Sub InitState()
     mStuckInRow = 0
     mSimplePdfs = False
     Set mFolderShortened = NewDictionary(vbTextCompare)
-    Set mRedoRows = NewDictionary(vbBinaryCompare)
-    Set mRedoneIds = NewDictionary(vbBinaryCompare)
     mRedone = 0
     mWorkSeq = 0
     mEventsPath = ""                                          ' (set by BeginRun for the backup folder chosen)
@@ -4575,8 +5414,25 @@ Private Sub InitState()
     mNotDownloaded = 0: mGone = 0: mOldest = 0
     mLeftOut = ""
     mSyncNote = ""
+    Set mMovedTo = NewDictionary(vbBinaryCompare)
+    Set mLookAlikes = New Collection
+    Set mToArchive = New Collection
+    Set mStoreList = Nothing
+    Set mStuckFiles = NewDictionary(vbTextCompare)
+    mNotMoved = False: mInDeleted = False
+    mMoved = 0: mBinned = 0: mPutAside = 0
     mFailedTxn = 0: mSkippedTxn = 0: mAlready = 0: mOutOfRange = 0: mErrors = 0
     mAttSaved = 0: mConverted = 0: mWarnings = 0: mProblems = 0: mEmlMade = 0: mEmlFailed = 0
+End Sub
+
+' What OpenIndex reads from the index, emptied.
+Private Sub ForgetIndex()
+    Set mExported = NewDictionary(vbBinaryCompare)
+    Set mRedoRows = NewDictionary(vbBinaryCompare)
+    Set mRedoneIds = NewDictionary(vbBinaryCompare)
+    Set mFingerprints = NewDictionary(vbBinaryCompare)
+    Set mTakenNames = NewDictionary(vbTextCompare)
+    Set mFoundAs = NewDictionary(vbBinaryCompare)
 End Sub
 
 Private Function BeginRun(ByVal root As String, ByVal forExport As Boolean) As Boolean
@@ -4611,7 +5467,14 @@ Private Function BeginRun(ByVal root As String, ByVal forExport As Boolean) As B
             Environ$("USERNAME") & " on " & Environ$("COMPUTERNAME") & ", Outlook " & OutlookVersion() & _
             ". Backup folder: " & root
     If Not OpenIndex() Then Exit Function
+    UndoUnfinishedMoves                                       ' undo file moves a crash cut short
+    If mRedoneIds.Count > 0 Then                              ' emails with two rows, as a run was cut short: one each,
+        DropOldIndexRows mRedoneIds                           ' before anything else looks at them
+        ForgetIndex
+        If Not OpenIndex() Then Exit Function
+    End If
     CleanStagingArea True                                     ' undo commits a crash cut short
+    If forExport Then CountOpenWhenStopped
     WriteBackupReadme
 
     If forExport Then
@@ -4688,6 +5551,7 @@ Private Sub FinishRun()
     LogInfo "Run finished" & IIf(mWasStopped, " (stopped early)", "") & IIf(Len(mFatal) > 0, " (STOPPED by a problem)", "") & _
             ": archived " & mCopied & " (Success " & mSuccess & ", Partial " & mPartial & ", OriginalOnly " & _
             mOriginalOnly & "), .eml copies made " & mEmlMade & ", already in the backup " & mAlready & _
+            ", moved as in Outlook " & mMoved & _
             ", made again " & mRedone & _
             ", not archived " & mFailedTxn & ", skipped " & mSkippedTxn & ", not downloaded yet " & mNotDownloaded & _
             ", other problems " & mErrors & _
@@ -4739,6 +5603,7 @@ Private Function RunSummary() As String
         If mEmlFailed > 0 Then s = s & "  (" & Format$(mEmlFailed, "#,##0") & " could not be made)"
         s = s & vbCrLf
     End If
+    If mMoved > 0 Then s = s & "Moved to other folders, as in Outlook: " & Format$(mMoved, "#,##0") & vbCrLf
     If mRedone > 0 Then s = s & "Made again (they had no full PDF before): " & Format$(mRedone, "#,##0") & vbCrLf
     s = s & "Portfolios: " & mPortfolioNote & vbCrLf
     If mProblems + mWarnings > 0 Then
@@ -4768,7 +5633,7 @@ Private Function WhatIsMissing() As String
     CountReason why, rest, mSkippedTxn, "skipped, as they failed or got stuck in " & MAX_STUCK_OUTLOOK & " or more runs"
     CountReason why, rest, mNotDownloaded, "not downloaded by Outlook yet"
     CountReason why, rest, mGone, "moved or deleted in Outlook during the run"
-    If mWasStopped Or Len(mFatal) > 0 Then CountReason why, rest, mTotal - mSeen, "not reached"
+    If mWasStopped Or Len(mFatal) > 0 Then CountReason why, rest, mTotal - mSeen + mPutAside, "not reached"
     CountReason why, rest, rest, "could not be opened"
     WhatIsMissing = Format$(n, "#,##0") & " (" & why & ")"
 End Function
@@ -4917,12 +5782,13 @@ End Function
 Private Sub ArchiveNewEmails(ByVal startFolder As Object, ByVal recurse As Boolean)
     ListNewEmails startFolder, recurse
     ArchiveListedEmails
+    FollowMoves 2                                             ' (those only noticed when they were opened)
 End Sub
 
 ' Step 1: what is new?  Goes through the folders once without opening any
 ' email, so that step 2 knows - and the window shows - how much there is to do.
 Private Sub ListNewEmails(ByVal startFolder As Object, ByVal recurse As Boolean)
-    Dim j As Long, oneByOne As Long
+    Dim j As Long, oneByOne As Long, fresh As Long
 
     If CHECK_FOR_NEW_MAIL_FIRST Then BringOutlookUpToDate startFolder, recurse
     If mCancel Then Exit Sub
@@ -4933,11 +5799,14 @@ Private Sub ListNewEmails(ByVal startFolder As Object, ByVal recurse As Boolean)
     If mCancel Then Exit Sub
     mListed = True
     NoteOfflineLimit startFolder
+    FollowMoves 1                                             ' emails moved in Outlook move in the backup too
+    If mCancel Then Exit Sub
     For j = 1 To mJobCount
         If mJobs(j).ItemByItem Then oneByOne = oneByOne + mJobs(j).Items
+        fresh = fresh + mJobs(j).NewCount - mJobs(j).Settled
     Next
-    mTotal = mNewCount + oneByOne
-    LogInfo "New emails to archive: " & Format$(mNewCount, "#,##0") & _
+    mTotal = fresh + oneByOne
+    LogInfo "New emails to archive: " & Format$(fresh, "#,##0") & _
             IIf(oneByOne > 0, ", and " & Format$(oneByOne, "#,##0") & " items to look at one by one", "") & _
             ". In the backup already: " & Format$(mAlready, "#,##0") & _
             IIf(mOutOfRange > 0, ". Outside the age limits: " & Format$(mOutOfRange, "#,##0"), "") & "."
@@ -5098,6 +5967,7 @@ Private Sub ListFolder(ByVal fld As Object, ByVal recurse As Boolean, ByVal isSt
 
     If IsMailFolder(fld) Then
         j = NewJob()
+        mJobs(j).InDeleted = IsInDeletedItems(fld)
         If IsSearchFolder(fld) Then                           ' each email goes under its own folder
             mJobs(j).RelFolder = ""
             mJobs(j).Label = FolderRelPath(fld) & " (search folder)"
@@ -5169,6 +6039,7 @@ Private Sub ListFolderItems(ByVal fld As Object, ByVal j As Long)
     mJobs(j).StoreId = CStr(GetProp(fld, "StoreID", ""))      ' READ-ONLY
     ForgetListed j
     doneBefore = mPhaseDone
+    mInDeleted = mJobs(j).InDeleted
     SetWhere mJobs(j).Label
 
     On Error GoTo NoTable
@@ -5179,6 +6050,7 @@ Private Sub ListFolderItems(ByVal fld As Object, ByVal j As Long)
     tbl.Columns.Add "SentOn"
     tbl.Columns.Add "CreationTime"
     tbl.Columns.Add PR_MESSAGE_FLAGS
+    tbl.Columns.Add "Subject"
     mJobs(j).Items = tbl.GetRowCount
     SetStep "Checking " & Format$(mJobs(j).Items, "#,##0") & " items against the backup"
 
@@ -5233,13 +6105,14 @@ Private Sub ForgetListed(ByVal j As Long)
     mJobs(j).Already = 0
     mJobs(j).OutOfRange = 0
     mJobs(j).NewCount = 0
+    mJobs(j).Settled = 0
     mJobs(j).FirstNew = mNewCount + 1
 End Sub
 
 ' One row of a folder's table: archived already, outside the age limits,
 ' waiting to be sent - or new.  False if the row cannot be used.
 Private Function ListRow(rows As Variant, ByVal r As Long, ByVal j As Long) As Boolean
-    Dim eid As String, d As Date, flags As Variant
+    Dim eid As String, d As Date, flags As Variant, similar As String
 
     On Error GoTo Failed
     eid = CStr(TableValue(rows, r, 0) & "")
@@ -5250,10 +6123,14 @@ Private Function ListRow(rows As Variant, ByVal r As Long, ByVal j As Long) As B
     If d > 0 And (mOldest = 0 Or d < mOldest) Then mOldest = d
     If mExported.Exists(eid) Then
         mJobs(j).Already = mJobs(j).Already + 1
+        NoteFolderSeen eid, mJobs(j).RelFolder                ' (moved in Outlook since?)
         ListRow = True
         Exit Function
     End If
-    If Not InDateRangeRoughly(d) Then
+    If Not mRedoRows.Exists(eid) Then                         ' an archived email, moved in Outlook, which gave it a new ID?
+        similar = LookAlikesOf(d, CStr(TableValue(rows, r, 5) & ""), 1)
+    End If
+    If Len(similar) = 0 And Not InDateRangeRoughly(d) Then
         mJobs(j).OutOfRange = mJobs(j).OutOfRange + 1
         ListRow = True
         Exit Function
@@ -5269,13 +6146,16 @@ Private Function ListRow(rows As Variant, ByVal r As Long, ByVal j As Long) As B
     If mNewCount = 0 Then
         ReDim mNewIds(1 To 256)
         ReDim mNewDates(1 To 256)
+        ReDim mNewLike(1 To 256)
     ElseIf mNewCount >= UBound(mNewIds) Then
         ReDim Preserve mNewIds(1 To mNewCount * 2)
         ReDim Preserve mNewDates(1 To mNewCount * 2)
+        ReDim Preserve mNewLike(1 To mNewCount * 2)
     End If
     mNewCount = mNewCount + 1
     mNewIds(mNewCount) = eid
     mNewDates(mNewCount) = d
+    mNewLike(mNewCount) = similar
     mJobs(j).NewCount = mJobs(j).NewCount + 1
     Exit Function
 Failed:
@@ -5307,7 +6187,7 @@ Private Sub ArchiveListedEmails()
         If StopRequested() Then Exit For
         If mJobs(j).ItemByItem Then
             ArchiveItemByItem j
-        ElseIf mJobs(j).NewCount > 0 Then
+        ElseIf mJobs(j).NewCount > mJobs(j).Settled Then
             ArchiveListedFolder j
         End If
     Next
@@ -5328,13 +6208,15 @@ End Sub
 Private Sub ArchiveListedFolder(ByVal j As Long)
     Dim i As Long, inARow As Long, opened As Long, gone As Long, problem As String, pending As Collection
     Dim seenBefore As Long, copiedBefore As Long, alreadyBefore As Long, outBefore As Long, listedAgain As Boolean
+    Dim asideBefore As Long
 
+    asideBefore = mLookAlikes.Count
     seenBefore = mSeen
     copiedBefore = mCopied
     alreadyBefore = mAlready - mJobs(j).Already
     outBefore = mOutOfRange - mJobs(j).OutOfRange
     SetWhere mJobs(j).Label
-    LogInfo "Folder: " & mJobs(j).Label & " (" & Format$(mJobs(j).NewCount, "#,##0") & " new of " & _
+    LogInfo "Folder: " & mJobs(j).Label & " (" & Format$(mJobs(j).NewCount - mJobs(j).Settled, "#,##0") & " new of " & _
             Format$(mJobs(j).Items, "#,##0") & " items)"
 FromTheStart:
     Set pending = New Collection                              ' emails that could not be opened (logged at the end)
@@ -5346,19 +6228,21 @@ FromTheStart:
             LogRowProblems pending
             Exit Sub
         End If
-        Select Case ArchiveListed(j, i, problem)
-        Case 0
-            opened = opened + 1
-            inARow = 0
-        Case 1
-            pending.Add problem
-            inARow = inARow + 1
-        Case Else
-            gone = gone + 1
-            inARow = inARow + 1
-        End Select
-        CountDone
-        If inARow >= MAX_ITEM_FAILURES Then Exit For
+        If Len(mNewIds(i)) > 0 Then                           ' ("" = an archived email that was only moved)
+            Select Case ArchiveListed(j, i, problem)
+            Case 0
+                opened = opened + 1
+                inARow = 0
+            Case 1
+                pending.Add problem
+                inARow = inARow + 1
+            Case Else
+                gone = gone + 1
+                inARow = inARow + 1
+            End Select
+            CountDone
+            If inARow >= MAX_ITEM_FAILURES Then Exit For
+        End If
     Next
     If inARow < MAX_ITEM_FAILURES And (opened > 0 Or pending.Count + gone = 0) Then
         LogRowProblems pending
@@ -5371,8 +6255,12 @@ FromTheStart:
     End If
 
     ' not one could be opened, or very many in a row could not
-    mTotal = mTotal - mJobs(j).NewCount
+    mTotal = mTotal - (mJobs(j).NewCount - mJobs(j).Settled)
     mSeen = seenBefore
+    Do While mLookAlikes.Count > asideBefore                  ' (those put aside just now are met again as well)
+        mLookAlikes.Remove mLookAlikes.Count
+        mPutAside = mPutAside - 1
+    Loop
     mAlready = alreadyBefore - (mCopied - copiedBefore)       ' (those archived just now are found there again)
     mOutOfRange = outBefore
     If Not listedAgain Then
@@ -5433,15 +6321,13 @@ Private Function ArchiveListed(ByVal j As Long, ByVal i As Long, problem As Stri
     Dim it As Object, rel As String, errNum As Long, errText As String, leftOut As Boolean
 
     problem = ""
+    mInDeleted = mJobs(j).InDeleted
+    mStoreInHand = mJobs(j).StoreId
+    mNotMoved = (mNewLike(i) = NOT_MOVED)
+    mNewLike(i) = NOT_MOVED                                   ' (ProcessItem looks at it itself, if that was not done yet)
     On Error GoTo Failed
     Set it = OutlookSession().GetItemFromID(mNewIds(i), mJobs(j).StoreId)   ' READ-ONLY
-    If Not mOtherIds Then
-        If CStr(GetProp(it, "EntryID", mNewIds(i))) <> mNewIds(i) Then      ' READ-ONLY
-            mOtherIds = True
-            LogInfo "This mailbox lists its emails under temporary IDs, so those in the backup already are counted as " & _
-                    "new until they are looked at (which takes a moment each)."
-        End If
-    End If
+    NoteOtherIds mNewIds(i), CStr(GetProp(it, "EntryID", mNewIds(i)))       ' READ-ONLY
     rel = mJobs(j).RelFolder
     If Len(rel) = 0 Then rel = ItemFolderRelPath(it, leftOut)   ' (a search folder: the email's own folder)
     If Len(rel) > 0 Then ProcessItem it, rel                  ' (checks the exact date itself)
@@ -5462,6 +6348,15 @@ Failed:
     End If
 End Function
 
+Private Sub NoteOtherIds(ByVal listed As String, ByVal own As String)
+    If mOtherIds Or listed = own Then Exit Sub
+    mOtherIds = True
+    LogInfo "This mailbox lists its emails under temporary IDs, so those in the backup already are counted as new until " & _
+            "they are looked at (which takes a moment each)."
+End Sub
+
+' The folder an email of a search folder is really in (as FolderRelPath gives
+' it), or "" - leftOut then says whether that is one the settings leave out.
 Private Function ItemFolderRelPath(ByVal it As Object, leftOut As Boolean) As String
     Dim fld As Object
     leftOut = False
@@ -5473,6 +6368,7 @@ Private Function ItemFolderRelPath(ByVal it As Object, leftOut As Boolean) As St
         Exit Function
     End If
     leftOut = (IsOutbox(fld) Or IsSkippedFolder(fld))
+    mInDeleted = IsInDeletedItems(fld)
     If Not leftOut Then ItemFolderRelPath = FolderRelPath(fld)
 End Function
 
@@ -5503,6 +6399,9 @@ Private Sub ArchiveItemByItem(ByVal j As Long)
     End If
     n = itms.Count
     SetWhere mJobs(j).Label
+    mInDeleted = mJobs(j).InDeleted
+    mStoreInHand = mJobs(j).StoreId
+    mNotMoved = False
     LogInfo "Folder: " & mJobs(j).Label & " (" & n & " items, looked at one by one)"
     For i = 1 To n
         If StopRequested() Then Exit For
@@ -5572,20 +6471,47 @@ Private Function IsSpecialFolder(ByVal fld As Object) As Boolean
     IsSpecialFolder = (InStr(1, mSpecialFolders.Item(storeId), "|" & fld.EntryID & "|", vbTextCompare) > 0)
 End Function
 
+' Deleted Items, or a folder inside it?
+Private Function IsInDeletedItems(ByVal fld As Object) As Boolean
+    Dim bin As Object, f As Object, n As Long
+    On Error GoTo Done                                        ' (above the top folder there is none: not found)
+    Set bin = fld.Store.GetDefaultFolder(OL_FOLDER_DELETED)   ' READ-ONLY
+    Set f = fld
+    For n = 1 To 50
+        If StrComp(CStr(f.EntryID), CStr(bin.EntryID), vbTextCompare) = 0 Then
+            IsInDeletedItems = True
+            Exit Function
+        End If
+        Set f = f.Parent                                      ' READ-ONLY
+        If f Is Nothing Then Exit Function
+    Next
+Done:
+End Function
+
 ' One email, start to finish: staging -> conversion -> validation -> commit -> index.
 Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
     Dim info As MailInfo, txn As EmailTxn, eid As String, d As Date, results As Object, saved As String
-    Dim inTransaction As Boolean, errNum As Long, errText As String
+    Dim inTransaction As Boolean, errNum As Long, errText As String, similar As String
 
     On Error GoTo Failed
     eid = CStr(GetProp(it, "EntryID", ""))                    ' READ-ONLY
     If Len(eid) > 0 Then
         If mExported.Exists(eid) Then
             mAlready = mAlready + 1
+            NoteFolderSeen eid, relFolder                     ' (moved in Outlook since?)
             Exit Sub
         End If
     End If
     d = ItemDateOf(it)
+    If Not mNotMoved And Len(eid) > 0 And Not mRedoRows.Exists(eid) Then
+        similar = LookAlikesOf(d, CStr(GetProp(it, "Subject", "")), 0)     ' READ-ONLY
+        If Len(similar) > 0 Then                              ' an archived email, moved in Outlook?  (See FollowMoves.)
+            mLookAlikes.Add eid & vbTab & ItemStoreId(it) & vbTab & relFolder & vbTab & similar & vbTab & "0" & _
+                            vbTab & "0" & vbTab & IIf(mInDeleted, "1", "")
+            mPutAside = mPutAside + 1
+            Exit Sub
+        End If
+    End If
     If Not InDateRange(d) Then                                ' 3. filter by age
         mOutOfRange = mOutOfRange + 1
         Exit Sub
@@ -5602,6 +6528,7 @@ Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
     If Not BeginTransaction(eid, relFolder, txn) Then GoTo Done          ' 4. staging transaction
     inTransaction = True
     ReadMailInfo it, info
+    info.Keys = ItemKeys(it)                                  ' READ-ONLY
     SetEmail info
     mEmailRef = EmailDescription(info, relFolder)             ' every warning and error names this email
     NoteTransactionDetails txn, info
@@ -5618,7 +6545,7 @@ Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
     Set results = CommitTransaction(txn, info, relFolder)                ' 8. commit to Email Files
     WriteIndexRow info, relFolder, txn, results                          ' 9. the index row
     DeleteFileQuietly txn.Dir & "\" & TXN_COMMITTED_FILE                ' (archived: nothing to undo any more)
-    If Len(eid) > 0 Then DictPut mExported, eid, True
+    If Len(eid) > 0 Then DictPut mExported, eid, relFolder
     If mRedoRows.Exists(eid) Then FinishRedo eid, results                ' its earlier copy (without PDF) goes
     saved = DictText(results, "Msg")
     If Len(saved) = 0 Then saved = DictText(results, "Pdf")
@@ -6011,8 +6938,9 @@ End Function
 Private Function ScanIndexForPortfolio(ByVal kind As Long, keys() As String, rowFiles() As Long, _
                                        rowBytes() As Double, rowKey() As Double) As Long
     Dim ts As Object, cols As Variant, row As Long, n As Long, entries() As PortfolioEntry, entryCount As Long
-    Dim j As Long, bytes As Double
+    Dim j As Long, bytes As Double, folderKeys As Object
 
+    Set folderKeys = NewDictionary(vbBinaryCompare)
     ReDim keys(1 To 1024)
     ReDim rowFiles(1 To 1024)
     ReDim rowBytes(1 To 1024)
@@ -6041,7 +6969,8 @@ Private Function ScanIndexForPortfolio(ByVal kind As Long, keys() As String, row
                 keys(n) = CStr(cols(COL_DATE)) & vbTab & Format$(row, "0000000")
                 rowFiles(row) = entryCount
                 rowBytes(row) = bytes
-                rowKey(row) = Val("&H" & Right$(CStr(cols(COL_ENTRY_ID)), 7))
+                rowKey(row) = Val("&H" & Right$(CStr(cols(COL_ENTRY_ID)), 7)) + _
+                              FolderKey(folderKeys, FromIndexText(CStr(cols(COL_FOLDER)))) + ArchivedKey(cols)
             End If
         End If
         If row Mod 50 = 0 Then
@@ -6087,7 +7016,7 @@ Private Function AssignPortfolioParts(ByVal kind As Long, keys() As String, ByVa
         rows = rows + 1
         files = files + rowFiles(row)
         bytes = bytes + rowBytes(row)
-        keySum = keySum + rowKey(row)
+        keySum = MixKey(keySum, rowKey(row))
     Next
     NotePart kind, part, rows, files, bytes, keySum, partSig, partFiles
     AssignPortfolioParts = part
@@ -6104,13 +7033,34 @@ Private Sub NotePart(ByVal kind As Long, ByVal part As Long, ByVal rows As Long,
 End Sub
 
 ' What a part holds, in one line.  While it stays the same, the part is not
-' written again.  (The "v2" at the end makes parts written before the
+' written again.  (The "v3" at the end makes parts written before the
 ' "YYYY.MM.DD Received - Subject" names be written once more.)
 Private Function PartSignature(ByVal kind As Long, ByVal rows As Long, ByVal files As Long, ByVal bytes As Double, _
                                ByVal keySum As Double) As String
     PartSignature = rows & "/" & files & "/" & Format$(bytes, "0") & "/" & Format$(keySum, "0") & "/" & _
                     IIf(kind = PF_EML, "eml", PORTFOLIO_ATTACHMENTS) & "/" & IIf(PORTFOLIO_FOLDERS, "folders", "flat") & _
-                    "/v2"
+                    "/v3"
+End Function
+
+' A number for a folder's name, so that an email that moves to another folder
+' changes its part's signature.  (Each folder is worked out once.)
+Private Function FolderKey(ByVal known As Object, ByVal folder As String) As Double
+    If Not known.Exists(folder) Then DictPut known, folder, CDbl(Val("&H" & Left$(Crc32Hex(folder), 7)))
+    FolderKey = known.Item(folder)
+End Function
+
+' A number for when an email was archived (ddhhmmss), so that one made again
+' changes its part's signature, even if its new files are as big as the old.
+Private Function ArchivedKey(ByVal cols As Variant) As Double
+    ArchivedKey = Val(Replace(Replace(Mid$(CStr(cols(COL_EXPORTED)), 9), ":", ""), " ", ""))
+End Function
+
+' One more email in a part's signature.  Its place counts too, so that two
+' emails that change places (folders) do not cancel each other out.
+Private Function MixKey(ByVal sum As Double, ByVal key As Double) As Double
+    Dim x As Double
+    x = sum * 16807# + key
+    MixKey = x - Int(x / 2147483647#) * 2147483647#
 End Function
 
 ' "Email Archive.pdf", then "Email Archive - part 2.pdf" ...; and
@@ -6348,18 +7298,22 @@ Private Function EmailDirection(ByVal cols As Variant) As String
             Exit Function
         End If
     Next
+    If mSentEmails.Count = 0 Then Exit Function
+    If mSentEmails.Exists(MoveFingerprint(CStr(cols(COL_DATE)), CStr(cols(COL_SUBJECT)))) Then EmailDirection = "Sent"
 End Function
 
 ' What tells sent emails from received ones: your own addresses (the accounts
 ' in this Outlook) and the Sent Items folder of every mailbox and data file.
 ' Kept in _System\SentHints.txt and added to run by run, so an email stays
-' "Sent" after its account or data file is removed from Outlook.
+' "Sent" after its account or data file is removed from Outlook (or after it
+' was moved to another folder: see KeepSent).
 Private Sub CollectDirectionHints()
     Dim ses As Object, acc As Object, st As Object, f As Object, s As String, text As String
-    Dim lines As Variant, i As Long, p As Long, k As Variant, before As Long, kind As String
+    Dim lines As Variant, i As Long, p As Long, kind As String
 
     Set mMyAddresses = NewDictionary(vbTextCompare)
     Set mSentFolders = NewDictionary(vbTextCompare)
+    Set mSentEmails = NewDictionary(vbBinaryCompare)
     On Error Resume Next
     If ReadUnicodeText(mSystemDir & "\" & DIRECTION_FILE, text) Then
         lines = Split(Replace(text, vbCrLf, vbLf), vbLf)
@@ -6370,32 +7324,48 @@ Private Sub CollectDirectionHints()
                 kind = Left$(s, p - 1)
                 If kind = "Address" Then DictPut mMyAddresses, LCase$(Mid$(s, p + 1)), True
                 If kind = "SentFolder" Then DictPut mSentFolders, Mid$(s, p + 1), True
+                If kind = "SentEmail" Then DictPut mSentEmails, Mid$(s, p + 1), True
             End If
         Next
     End If
-    before = mMyAddresses.Count + mSentFolders.Count
+    text = ""
     Set ses = OutlookSession()
     If Not ses Is Nothing Then
         For Each acc In ses.Accounts                          ' READ-ONLY
             s = LCase$(Trim$(CStr(acc.SmtpAddress)))
-            If InStr(s, "@") > 0 Then DictPut mMyAddresses, s, True
+            If InStr(s, "@") > 0 And Not mMyAddresses.Exists(s) Then
+                mMyAddresses.Add s, True
+                text = text & vbCrLf & "Address" & vbTab & s
+            End If
         Next
         For Each st In ses.Stores                             ' READ-ONLY
             Set f = Nothing
             Set f = st.GetDefaultFolder(OL_FOLDER_SENT)       ' READ-ONLY
-            If Not f Is Nothing Then DictPut mSentFolders, FolderRelPath(f), True
+            If Not f Is Nothing Then
+                s = FolderRelPath(f)
+                If Not mSentFolders.Exists(s) Then
+                    mSentFolders.Add s, True
+                    text = text & vbCrLf & "SentFolder" & vbTab & s
+                End If
+            End If
         Next
     End If
-    If mMyAddresses.Count + mSentFolders.Count > before Then
-        text = ""
-        For Each k In mMyAddresses.Keys
-            text = text & "Address" & vbTab & k & vbCrLf
-        Next
-        For Each k In mSentFolders.Keys
-            text = text & "SentFolder" & vbTab & k & vbCrLf
-        Next
-        WriteUnicodeText mSystemDir & "\" & DIRECTION_FILE, text
-    End If
+    If Len(text) > 0 Then AppendUnicodeLines mSystemDir & "\" & DIRECTION_FILE, Mid$(text, 3)
+End Sub
+
+' A sent email that leaves a Sent Items folder is still a sent one: noted in
+' _System\SentHints.txt if its address does not say so.  (before, after: its rows)
+Private Sub KeepSent(ByVal before As Variant, ByVal after As Variant)
+    Dim fp As String
+    If EmailDirection(before) <> "Sent" Then Exit Sub
+    If EmailDirection(after) = "Sent" Then Exit Sub
+    fp = MoveFingerprint(CStr(before(COL_DATE)), CStr(before(COL_SUBJECT)))
+    DictPut mSentEmails, fp, True
+    On Error GoTo Failed
+    AppendUnicodeLines mSystemDir & "\" & DIRECTION_FILE, "SentEmail" & vbTab & fp
+    Exit Sub
+Failed:
+    LogWarn "It could not be noted that this is a sent email (" & Err.Description & "); the portfolios may list it as Received."
 End Sub
 
 ' Adds one file of an email if it is still in Email Files.  True if added.
@@ -6702,24 +7672,12 @@ End Function
 Private Sub MakeMissingEmlFiles()
     Dim ts As Object, cols As Variant, rowText As Variant, todo As Collection, msgRel As String
     Dim tries As Object, kept As Object, failedNow As Object, row As Long, done As Long, made As Long
-    Dim failed As Long, gaveUp As Long, n As Long, problem As String, errText As String, busy As String
+    Dim failed As Long, gaveUp As Long, n As Long, problem As String, errText As String
     Dim k As Variant
 
     If Not MAKE_EML_COPIES Then Exit Sub
     On Error GoTo Failed
     Set tries = LoadEmlTries()
-    ' a copy that was being made when Outlook stopped: that email may be the
-    ' cause, so it counts as a try (and an email that stops Outlook every time
-    ' cannot hold up the rest)
-    If ReadUnicodeText(mSystemDir & "\" & EML_BUSY_FILE, busy) Then
-        busy = Trim$(Replace(Replace(busy, vbCr, ""), vbLf, ""))
-        If Len(busy) > 0 Then
-            DictPut tries, busy, CLng(Val(DictText(tries, busy))) + 1
-            SaveEmlTries tries
-            LogWarn "Outlook stopped while it was making the .eml copy of " & busy & "; that counts as one try."
-        End If
-        DeleteFileQuietly mSystemDir & "\" & EML_BUSY_FILE
-    End If
     Set kept = NewDictionary(vbTextCompare)
     Set failedNow = NewDictionary(vbTextCompare)
     Set todo = New Collection
@@ -6735,7 +7693,7 @@ Private Sub MakeMissingEmlFiles()
             msgRel = FromIndexText(CStr(cols(COL_MSG)))
             If Len(msgRel) > 0 Then
                 If Not mFso.FileExists(JournalFullPath(EmlPathOf(msgRel))) Then
-                    If mFso.FileExists(JournalFullPath(msgRel)) Then
+                    If mFso.FileExists(JournalFullPath(msgRel)) And Not mStuckFiles.Exists(EmlPathOf(msgRel)) Then
                         n = CLng(Val(DictText(tries, msgRel)))
                         If n > 0 Then DictPut kept, msgRel, n
                         If n < MAX_EML_TRIES Then
@@ -6836,15 +7794,24 @@ Private Function EmlPathOf(ByVal msgRel As String) As String
     End If
 End Function
 
+' The name an .eml copy has while it is put in place.
+Private Function PartialEmlPath(ByVal emlPath As String) As String
+    PartialEmlPath = Left$(emlPath, Len(emlPath) - 1) & "_"
+End Function
+
 ' Which email an index row is, for the logs (as EmailDescription).
 Private Function EmailRefOfRow(ByVal cols As Variant) As String
     Dim info As MailInfo
+    InfoOfRow cols, info
+    EmailRefOfRow = EmailDescription(info, FromIndexText(CStr(cols(COL_FOLDER))))
+End Function
+
+Private Sub InfoOfRow(ByVal cols As Variant, info As MailInfo)
     info.ItemDate = ParseIsoDateTime(CStr(cols(COL_DATE)))
     info.FromName = FromIndexText(CStr(cols(COL_FROM)))
     info.FromAddr = FromIndexText(CStr(cols(COL_FROM_ADDR)))
     info.Subject = FromIndexText(CStr(cols(COL_SUBJECT)))
-    EmailRefOfRow = EmailDescription(info, FromIndexText(CStr(cols(COL_FOLDER))))
-End Function
+End Sub
 
 ' How often making each .eml copy has failed: Email Files path -> runs.
 Private Function LoadEmlTries() As Object
@@ -6873,6 +7840,25 @@ Private Sub SaveEmlTries(ByVal tries As Object)
         ts.Write text
         ts.Close
     End If
+End Sub
+
+' An archived .msg that Outlook had open when it stopped - to make its .eml
+' copy, or to compare it with an email moved in Outlook - may be the cause.  So
+' that counts as a try, and an email that stops Outlook every time cannot hold
+' up the rest.
+Private Sub CountOpenWhenStopped()
+    Dim tries As Object, busy As String
+    If Not ReadUnicodeText(mSystemDir & "\" & EML_BUSY_FILE, busy) Then Exit Sub
+    busy = Trim$(Replace(Replace(busy, vbCr, ""), vbLf, ""))
+    If Len(busy) > 0 Then
+        DeleteFileQuietly PartialEmlPath(JournalFullPath(EmlPathOf(busy)))
+        Set tries = LoadEmlTries()
+        DictPut tries, busy, CLng(Val(DictText(tries, busy))) + 1
+        SaveEmlTries tries
+        LogWarn "Outlook stopped while it had the archived copy of an email open: " & busy & ". That counts as one try to " & _
+                "make its .eml copy."
+    End If
+    DeleteFileQuietly mSystemDir & "\" & EML_BUSY_FILE
 End Sub
 
 ' The .eml copy of one archived email, from its .msg: the .msg is copied to a
@@ -6918,10 +7904,11 @@ Private Function MakeEmlFromMsg(ByVal msgPath As String, ByVal emlPath As String
     If Len(problem) = 0 Then
         ' in beside the .msg under a temporary name (as long as the real one)
         ' first, so that a move cut short never leaves half an .eml behind
-        partial = Left$(emlPath, Len(emlPath) - 1) & "_"
+        partial = PartialEmlPath(emlPath)
         DeleteFileQuietly partial
         mFso.MoveFile work & "\email.eml", partial
         mFso.MoveFile partial, emlPath
+        partial = ""
         SetFileDate emlPath, info.ItemDate
         If Len(missing) > 0 Then
             LogWarn "Its .eml copy was made without " & missing & ", which could not be saved (its .msg copy has it)."
@@ -6931,6 +7918,7 @@ CleanUp:
     On Error Resume Next
     If Not sh Is Nothing Then sh.Close OL_DISCARD
     Set sh = Nothing
+    If Len(partial) > 0 Then DeleteFileQuietly partial        ' (it did not get its real name)
     If Len(work) > 0 Then
         mFso.DeleteFile work & "\part*.bin", True             ' (these go even while Outlook holds email.msg)
         DeleteFolderQuietly work

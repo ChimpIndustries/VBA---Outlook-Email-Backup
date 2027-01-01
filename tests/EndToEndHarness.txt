@@ -7,7 +7,7 @@
 '==============================================================================
 
 ' One run, as ExportEmailsToBackup makes it once the folders are chosen.
-' Returns "OK <archived> <already there> <not archived> <.eml made>", or
+' Returns "OK <archived> <already there> <not archived> <.eml made> <moved>", or
 ' what stopped it.
 Public Function H_Run(ByVal hooks As Object, ByVal root As String, ByVal startFolder As Object, _
                       ByVal recurse As Boolean) As String
@@ -26,7 +26,7 @@ Public Function H_Run(ByVal hooks As Object, ByVal root As String, ByVal startFo
     ElseIf BeginRun(root, True) Then
         ArchiveNewEmails startFolder, recurse
         FinishRun
-        H_Run = "OK " & mCopied & " " & mAlready & " " & mFailedTxn & " " & mEmlMade
+        H_Run = "OK " & mCopied & " " & mAlready & " " & mFailedTxn & " " & mEmlMade & " " & mMoved
     Else
         H_Run = "NOT STARTED"
     End If

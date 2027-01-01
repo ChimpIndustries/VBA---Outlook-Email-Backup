@@ -19,19 +19,36 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.join(HERE, "..", "OutlookEmailExtractor-VBA.txt")
 
 
+def modules():
+    """The program with the checks of ExtractorHelperTests.txt, some at a time: a module in
+    LibreOffice Basic holds at most 63 K characters of names and texts, and the program needs most of that."""
+    extractor = read_module(CODE)
+    head, *checks = re.split(r"(?m)^(?=Private Sub T_\w+\(\))", read_module(os.path.join(HERE, "ExtractorHelperTests.txt")))
+    groups = [[]]
+    for check in checks:
+        if sum(map(len, groups[-1])) + len(check) > 12000 and groups[-1]:
+            groups.append([])
+        groups[-1].append(check)
+    for group in groups:
+        calls = "\r\n    ".join(re.match(r"Private Sub (T_\w+)", check).group(1) for check in group)
+        assert head.count("'CALLS") == 1
+        yield extractor + "\r\n" + head.replace("'CALLS", calls) + "".join(group)
+
+
 class ExtractorHelperTests(unittest.TestCase):
     def test_helpers(self):
-        extractor = read_module(CODE)
-        tests = read_module(os.path.join(HERE, "ExtractorHelperTests.txt"))
         samples = ["", "a", "123456789", "00000000A1B2C3D4E5F60708090A0B0C",
                    "Caf\u00e9 \u4e2d\U0001F600", "x" * 500]
+        checked = 0
         with LibreOfficeBasic() as lo:
-            lo.add_module("EmailExtractor", extractor + "\r\n" + tests)
-            result = lo.call("EmailExtractor", "T_RunAll")
+            for module in modules():
+                lo.add_module("EmailExtractor", module)
+                result = lo.call("EmailExtractor", "T_RunAll")
+                self.assertTrue(result, "the module did not compile or the tests crashed")
+                self.assertTrue(result.startswith("OK "), "\n" + result)
+                checked += int(result.split()[1])
             crcs = [lo.call("EmailExtractor", "T_Crc", s) for s in samples]
-        self.assertTrue(result is not None, "the module did not compile or the tests crashed")
-        self.assertTrue(result.startswith("OK "), "\n" + result)
-        self.assertGreater(int(result.split()[1]), 150)
+        self.assertGreater(checked, 300)
         # CRC-32 of the UTF-16LE bytes, exactly as zlib computes it
         for s, crc in zip(samples, crcs):
             self.assertEqual(crc, "%08X" % zlib.crc32(s.encode("utf-16-le")), repr(s))
@@ -71,8 +88,7 @@ class ExtractorHelperTests(unittest.TestCase):
         pages.append(("<style>w1z<p>w2z", ["w1z", "w2z"]))            # never closed: shown rather than lost
         pages.append(("<!-- w3z <p>w4z", ["w3z", "w4z"]))
         with LibreOfficeBasic() as lo:
-            lo.add_module("EmailExtractor", read_module(CODE) + "\r\n" +
-                          read_module(os.path.join(HERE, "ExtractorHelperTests.txt")))
+            lo.add_module("EmailExtractor", next(modules()))
             for html, words in pages:
                 simple = lo.call("EmailExtractor", "T_Simple", html)
                 self.assertEqual(re.findall(r"w\d+z", simple), words, html)

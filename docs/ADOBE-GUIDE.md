@@ -30,7 +30,7 @@ Open `Email Archive.pdf` in Acrobat or Reader (the desktop apps; web browsers ca
 
 **The names.** Each email is named `<day> Received - <subject>` or `<day> Sent - <subject>`, for example `2019.03.14 Received - Budget for Q2.pdf`. An email counts as *Sent* when it is in a *Sent Items* folder or comes from one of your own addresses. Its attachments come right after it, named after it: `2019.03.14 Received - Budget for Q2 - Budget.xlsx`. Two emails with the same name in one folder (two replies on the same day, say) are told apart by ` (2)`.
 
-**Folders.** The portfolio opens on its folders: your mailbox, and inside it *Inbox*, *Sent Items* and your own folders, exactly as in Outlook. Double-click a folder to open it; use the arrow or the folder path above the list to go back up.
+**Folders.** The portfolio opens on its folders: your mailbox, and inside it *Inbox*, *Sent Items* and your own folders, exactly as in Outlook. Double-click a folder to open it; use the arrow or the folder path above the list to go back up. If you move emails to other folders in Outlook, they move here too the next time the macro runs.
 
 **The list.** In a folder, every email is one row, followed by its attachments. The columns:
 
@@ -141,7 +141,7 @@ Windows reads inside PDFs when Adobe Acrobat or Reader is installed, and inside 
 | a row inside a **portfolio** (Acrobat Standard/Pro) | Only that portfolio file changes. When new emails have to go into it, your version is kept as `… (your changes, <date>).pdf` and a new one is made. |
 | a `… (your changes, <date>).pdf` file | Safe, once you have copied over anything you still need. |
 
-Keep the files in `Email Files` where the macro put them: the portfolios are made from them, and an email whose files were moved away counts as deleted. Leave the `_System` folder alone too: it is how the macro knows what is already archived.
+Keep the files in `Email Files` where the macro put them: the portfolios are made from them, and an email whose files were moved away counts as deleted. To have an email in another folder, move it in Outlook and run the macro: it moves the files itself. Leave the `_System` folder alone too: it is how the macro knows what is already archived.
 
 ---
 
