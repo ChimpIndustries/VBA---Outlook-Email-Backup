@@ -93,6 +93,7 @@ class World:
         self.cached = False                    # Outlook keeps a copy of the mailbox (Cached Exchange Mode)
         self.header_only = set()               # EntryIDs of emails Outlook has only the header of
         self.progress = []                     # what the progress window showed: (phase, percent, line, step)
+        self.fail_display = False              # True: bringing the progress window up to date fails
         self.session = FakeSession(self, mailbox)
 
     # ----- operations and crashes
@@ -253,6 +254,8 @@ class Hooks(Fake):
     METHODS = ("NewObject", "Ask", "Convert", "StopNow", "NativePath", "Shown")
 
     def m_Shown(self, phase, percent, line, step):
+        if self.world.fail_display:
+            raise RuntimeError("Overflow")
         self.world.progress.append((phase, int(percent), line, step))
 
     def m_NativePath(self, path):

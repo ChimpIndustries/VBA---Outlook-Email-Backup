@@ -502,6 +502,7 @@ Private mEmailText As String       ' the email in hand
 Private mStepText As String        ' the step in hand ("Making the email PDF"), and since when
 Private mStepAt As Date
 Private mLastWrite As Single       ' Timer when the window was last written
+Private mDisplayFailed As Boolean  ' a problem with the window was noted in this run
 Private mRateT(0 To 63) As Date    ' samples of (time, done) for the pace of the last minutes
 Private mRateN(0 To 63) As Long
 Private mRateAt As Long
@@ -3524,12 +3525,14 @@ Private Function RecentRate(ByVal done As Long) As Double
 End Function
 
 ' Seconds still to go, or -1 while that cannot be told: a first estimate comes
-' after three emails, and gets better from there.
+' after three emails, and gets better from there.  (One of more than 99 days
+' says nothing: a run that stood still for a night, say.)
 Private Function EtaSeconds(ByVal done As Long, ByVal total As Long, ByVal secs As Double, ByVal rate As Double) As Double
     EtaSeconds = -1
     If total <= 0 Or done >= total Then Exit Function
     If rate <= 0 And secs >= 5 And done >= 3 Then rate = done / secs   ' the average so far
     If rate > 0 Then EtaSeconds = (total - done) / rate
+    If EtaSeconds > 99 * 86400# Then EtaSeconds = -1
 End Function
 
 Private Function PercentOf(ByVal done As Long, ByVal total As Long) As Long
@@ -3551,7 +3554,7 @@ Private Function EtaLine(ByVal done As Long, ByVal total As Long, ByVal secs As 
     If eta >= 0 Then
         finish = DateAdd("s", CLng(eta), Now)
         EtaLine = JoinText(EtaLine, "about " & DurationText(eta) & " left for this step", "  -  ")
-        If eta < 20 * 3600 Then
+        If eta < 20 * 3600# Then                              ' (#: 72,000 is too much for VBA's Integer)
             EtaLine = EtaLine & " (until about " & FormatStamp(finish, "hh:nn") & ")"
         Else
             EtaLine = EtaLine & " (until about " & FormatStamp(finish, "yyyy-mm-dd hh:nn") & ")"
@@ -3563,10 +3566,14 @@ Private Function EtaLine(ByVal done As Long, ByVal total As Long, ByVal secs As 
 End Function
 
 ' Brings the window up to date: what the run is doing, the bar, the
-' percentage and the time left, and the email in hand.
+' percentage and the time left, and the email in hand.  It is only a display:
+' whatever goes wrong with it is noted once and never stops the backup.
 Private Sub WriteProgress()
     Dim done As Long, total As Long, secs As Double, phaseText As String, nowText As String, lineText As String
+    Dim errNum As Long, errText As String
 
+    mLastWrite = Timer
+    On Error GoTo Failed
     done = mPhaseDone
     total = mPhaseTotal
     SampleRate done
@@ -3580,11 +3587,9 @@ Private Sub WriteProgress()
     If Len(mWhereText) > 0 Then nowText = JoinText(nowText, "in " & Replace(mWhereText, "\", " \ "), vbVerticalTab)
     If Len(nowText) = 0 Then nowText = " "
     lineText = EtaLine(done, total, secs, RecentRate(done))
-    mLastWrite = Timer
     If Not mTestHooks Is Nothing Then mTestHooks.Shown phaseText, PercentOf(done, total), lineText, nowText   ' (the automated tests)
     If Not mProgressOpen Then Exit Sub
 
-    On Error GoTo Closed
     If mProgressDoc.ProtectionType <> WD_NO_PROTECTION Then mProgressDoc.Unprotect
     SetSlot "Phase", phaseText
     SetBar PercentOf(done, total)
@@ -3594,14 +3599,20 @@ Private Sub WriteProgress()
     mProgressDoc.Protect WD_ALLOW_ONLY_READING                ' nothing to type in, so closing never asks to save
     mProgressDoc.Saved = True
     Exit Sub
-Closed:
-    ' Word may only be busy (a menu or a dialog is open in it): then this update is skipped.
-    If Not IsBusyError(Err.Number) Then
-        If ProgressWindowClosed() Then
-            mCancel = True
-            mWasStopped = True
-            LogInfo "Stopped by the user (the progress window was closed)."
-        End If
+Failed:
+    errNum = Err.Number
+    errText = Err.Description
+    Resume Recover
+Recover:
+    On Error Resume Next
+    If IsBusyError(errNum) Then Exit Sub                      ' (a menu or a dialog is open in Word: the next update)
+    If ProgressWindowClosed() Then
+        mCancel = True
+        mWasStopped = True
+        LogInfo "Stopped by the user (the progress window was closed)."
+    ElseIf Not mDisplayFailed Then
+        mDisplayFailed = True
+        LogWarn "The progress window could not be brought up to date (" & errText & "). The backup goes on."
     End If
 End Sub
 
@@ -5399,6 +5410,7 @@ Private Sub InitState()
     Set mSpecialFolders = NewDictionary(vbTextCompare)
     mCancel = False
     mWasStopped = False
+    mDisplayFailed = False
     mFatal = ""
     mNoWord = False
     mAppGone = False
@@ -7566,7 +7578,8 @@ Private Function SameFileStamp(ByVal was As String, ByVal cur As String) As Bool
     b = Split(cur, vbTab)
     If UBound(a) < 2 Or UBound(b) < 2 Then Exit Function
     If CStr(a(1)) <> CStr(b(1)) Or Len(CStr(b(2))) = 0 Then Exit Function
-    secs = Abs(DateDiff("s", ParseIsoDateTime(CStr(a(2))), ParseIsoDateTime(CStr(b(2)))))
+    secs = Abs(CDbl(ParseIsoDateTime(CStr(a(2)))) - CDbl(ParseIsoDateTime(CStr(b(2))))) * 86400#   ' (not DateDiff: over
+    '                                                           68 years of seconds - no date in one of them - is too much for it)
     SameFileStamp = (secs <= 2 Or Abs(secs - 3600) <= 2)
 End Function
 

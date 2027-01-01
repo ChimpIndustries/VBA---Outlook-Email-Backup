@@ -248,6 +248,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(sorted(run.world.unknown), [], "members the stand-ins do not have")
         self.assertEqual(run.world.violations, [], "the mailbox was changed")
         self.check_summary(run.world)
+        if not run.world.fail_display:
+            self.assertNotIn("could not be brought up to date", self.problems())
         return result, run.world
 
     @staticmethod
@@ -506,6 +508,21 @@ class EndToEnd(unittest.TestCase):
     def first_ok(self, result):
         self.assertTrue(result.startswith("OK "), result)
         return [int(x) for x in result.split()[1:]]
+
+    def test_trouble_with_the_progress_window_never_stops_a_run(self):
+        """Found on a real PC: an error while the time left was worked out
+        stopped the whole run."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+
+        def setup(w):
+            w.fail_display = True
+        result, world = self.run_export(mb, setup=setup)
+        self.assertTrue(result.startswith("OK "), result)
+        self.check_backup(mb, self.all_ids(mb))
+        self.assertEqual(self.problems().count("could not be brought up to date ("), 1)
+        self.assertIn("Overflow", self.problems())
+        self.assertNotIn("| ERROR |", self.problems())
 
     # ------------------------------------------------------------------ crashes
     def test_crash_at_many_points_then_repair(self):

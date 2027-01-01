@@ -153,6 +153,14 @@ class SourceFileTests(unittest.TestCase):
                   "    Foo x, y, z\r\n    Foo w, z, 1\r\n    Call Foo(w, y, x)\r\nEnd Sub\r\n")
         self.assertEqual(len(vba_static.byref_mismatches(broken)), 2, vba_static.byref_mismatches(broken))
 
+    def test_no_integer_overflow(self):
+        # Found on a real PC: "20 * 3600" stopped the run with "Overflow".
+        for path in (CODE, TEST_CODE):
+            with self.subTest(path=os.path.basename(path)):
+                self.assertEqual(vba_static.integer_overflows(read_text(path)), [])
+        code = "x = 20 * 3600\r\ny = 20 * 3600#\r\nz = 20 * 360 + 32000 + 1000\r\nw = 20 * 86400\r\n"
+        self.assertEqual(len(vba_static.integer_overflows(code)), 2, vba_static.integer_overflows(code))
+
     def test_macros_listed_in_alt_f8(self):
         # The macros a user can run are the Public Subs without arguments: just
         # the one that does everything, and the optional setup check.

@@ -360,6 +360,12 @@ Private Sub T_Block6Logging()
     T_Eq "eta after three", EtaSeconds(3, 63, 30, 0), 600
     T_Eq "eta not in the first seconds", EtaSeconds(5, 200, 4, 0), -1
     T_Eq "eta at the end", EtaSeconds(200, 200, 100, 0), -1
+    T_Eq "eta of a run that stood still", EtaSeconds(3, 200000, 50000, 0), -1
+    T_True "same file", SameFileStamp("x" & vbTab & "10" & vbTab & "2026-10-13 20:46:14", vbTab & "10" & vbTab & "2026-10-13 20:46:15")
+    T_True "same file, summer time", SameFileStamp("x" & vbTab & "10" & vbTab & "2026-10-13 20:46:14", vbTab & "10" & vbTab & "2026-10-13 19:46:14")
+    T_True "another time", Not SameFileStamp("x" & vbTab & "10" & vbTab & "2026-10-13 20:46:14", vbTab & "10" & vbTab & "2026-10-13 20:47:14")
+    T_True "another size", Not SameFileStamp("x" & vbTab & "10" & vbTab & "2026-10-13 20:46:14", vbTab & "11" & vbTab & "2026-10-13 20:46:14")
+    T_True "no date noted", Not SameFileStamp("x" & vbTab & "10" & vbTab, vbTab & "10" & vbTab & "2026-10-13 20:46:14")
     T_Eq "eta line", InStr(EtaLine(100, 200, 100, 0), "50%  -  about 1 min left for this step (until about "), 1
     T_True "eta line so far", Right$(EtaLine(100, 200, 100, 0), 12) = "1 min so far"
     T_Eq "eta line waiting", EtaLine(1, 200, 4, 0), "0%  -  the time left shows after the first few"

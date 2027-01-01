@@ -9,7 +9,10 @@ Basic lets through, so the LibreOffice test run alone would not catch them:
   ("Ambiguous name detected"),
 * the same line label twice in one procedure ("Duplicate label"),
 * a variable of another type passed to a ByRef parameter
-  ("ByRef argument type mismatch").
+  ("ByRef argument type mismatch");
+
+and for one error at run time that LibreOffice does not have: VBA works out
+"20 * 3600" as an Integer, which ends at 32,767 ("Overflow").
 """
 
 import collections
@@ -115,6 +118,20 @@ def problems(text):
             proc["labels"][m.group(1).lower()] += 1
     found += [f"module level: '{k}' declared twice" for k, v in module_names.items() if v > 1]
     found += [f"module level: '{k}' is also a procedure" for k in module_names if k in proc_names]
+    return found
+
+
+# --- "Overflow" --------------------------------------------------------------
+# A whole number up to 32,767 is an Integer in VBA, and so is the sum or product
+# of two of them - even where the result goes into a Long or a Double.
+
+def integer_overflows(text):
+    found = []
+    for n, s in logical_lines(text):
+        for m in re.finditer(r"(?<![\w.#&!%@^])(\d+)\s*([*+])\s*(\d+)(?![\w.#&!@^])", s):
+            a, b = int(m.group(1)), int(m.group(3))
+            if max(a, b) <= 32767 < (a * b if m.group(2) == "*" else a + b):
+                found.append(f"line {n}: {m.group(0)} overflows an Integer")
     return found
 
 
