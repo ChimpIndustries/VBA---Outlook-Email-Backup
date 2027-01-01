@@ -509,6 +509,69 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(result.startswith("OK "), result)
         return [int(x) for x in result.split()[1:]]
 
+    def test_the_window_says_when_to_check(self):
+        """How long a step usually takes, and until when all is well: a macro that waits for Word
+        cannot count the time.  A step that takes longer is marked where it can be, and logged."""
+        mb = self.make_mailbox()
+        self.mailbox_accounts = mb.accounts
+        result, world = self.run_export(mb)
+        self.first_ok(result)
+        for phase, percent, line, step in world.progress:
+            self.assertRegex(step.split("\x0b")[-1], r"^OK until \d+:\d\d( [AP]M)?\.  If nothing here has changed by then, ")
+        self.assertTrue(any("  -  usually takes about 1 s" in p[3] for p in world.progress))
+        self.assertNotIn("longer than usual", self.events())
+
+        self.new_email(mb, "N01", "Slow one", 30)
+        self.new_email(mb, "N02", "Quick one", 31)
+        self.reload([("MIN_CHECK_SECONDS As Long = 120 ", "MIN_CHECK_SECONDS As Long = 1 "),
+                     ("FIRST_CHECK_SECONDS As Long = 180 ", "FIRST_CHECK_SECONDS As Long = 1 "),
+                     ("MAX_CHECK_SECONDS As Long = 600 ", "MAX_CHECK_SECONDS As Long = 1 "),
+                     ("    mMoreTime = 60 ", "    mMoreTime = 0 "),
+                     ("SYNC_POLL_SECONDS As Long = 0 ", "SYNC_POLL_SECONDS As Long = 1 "),
+                     ("SYNC_QUIET_SECONDS As Long = 0 ", "SYNC_QUIET_SECONDS As Long = 3 ")])
+        try:
+            result, world = self.run_export(mb, setup=lambda w: w.slow_convert.update({"Slow one": 2.5}))
+        finally:
+            self.restore()
+        self.assertEqual(self.first_ok(result)[0], 2)
+        late = [e for e in self.events().splitlines() if "longer than usual: Making the email PDF" in e]
+        self.assertEqual(len(late), 1, late)
+        self.assertRegex(late[0], r"\| INFO  \| This took \d+ s, longer than usual: .* \| email: .*Slow one")
+        marked = {p[3].split("\x0b")[0] for p in world.progress if "TAKING LONGER THAN USUAL" in p[3]}
+        self.assertIn("Waiting until all new mail is there", marked)
+        self.check_backup(mb, self.all_ids(mb))
+
+    def test_what_the_progress_window_shows(self):
+        """The window's own code, with a stand-in for its Word document: the texts, and the
+        line that says when to check - green, red when something takes too long, green again."""
+        run = Run(self.lo, self.base, self.make_mailbox())
+        self.reload([(call, call.replace(", r", ", r.Number").replace("(r,", "(r.Number,")) for call in
+                     ("mProgressDoc.Bookmarks.Add name, r", "doc.Bookmarks.Add CStr(names(i)), r", "doc.Tables.Add(r, 1, 2)")])
+        try:
+            self.assertEqual(self.lo.call("EmailExtractor", "H_Window", run.hooks), "OK")
+        finally:
+            self.restore()
+        self.assertEqual(run.world.unknown, set())
+        doc, (start, step, late, after) = run.world.window, run.world.looks
+        green, red = 56 + 142 * 256 + 60 * 65536, 192
+        ok = r"OK until \d+:\d\d( [AP]M)?"
+        for seen in (start, step, after):
+            self.assertRegex(seen["Check"][0], "^" + ok + r"\.  If nothing here has changed by then, see below what to check\.$")
+            self.assertEqual(seen["Check"][1], green)
+        self.assertEqual(late["Check"], ("TAKING LONGER THAN USUAL.  See below what to check.", red))
+        self.assertEqual(start["Phase"][0], "Starting")
+        self.assertEqual(step["Phase"][0], "Step 2 of 5:  Archiving the new emails  -  0 of 200 done")
+        self.assertRegex(step["Now"][0], r"^Making the email PDF\x0bStarted at \d+:\d\d:\d\d( [AP]M)?$")
+        self.assertRegex(after["Now"][0], r"^Saving attachment 1 of 2: a\.txt\x0bStarted at ")
+        self.assertRegex(step["title"], "^0% - " + ok + " - Outlook Email Extractor$")
+        self.assertEqual(late["title"], "0% - LONGER THAN USUAL - Outlook Email Extractor")
+        self.assertEqual((step["bar"], after["bar"]), (1, 25))
+        self.assertRegex(after["title"], "^25% - " + ok + " - Outlook Email Extractor$")
+        self.assertEqual([p.values["Text"].split("\x0b")[0][:22] for p in doc.paragraphs][6:],
+                         ["Is it past the time ab", "Close this window to s"])
+        self.assertTrue(doc.protected and doc.saved, "closing the window would ask to save it")
+        self.assertEqual(len(doc.changes), after["changes"], "the same again: nothing is written, so nothing flickers")
+
     def test_trouble_with_the_progress_window_never_stops_a_run(self):
         """Found on a real PC: an error while the time left was worked out
         stopped the whole run."""
@@ -1047,7 +1110,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual([p[1] for p in shown], sorted(p[1] for p in shown), "it only goes up")
         self.assertIn("  -  2 of 5 done", " ".join(p[0] for p in shown))
         steps = [p[3] for p in shown]
-        self.assertTrue(any(t.startswith("Making the email PDF  (since ") and "New 3" in t for t in steps), steps[:9])
+        self.assertTrue(any(t.startswith("Making the email PDF\x0bStarted at ") and "New 3" in t for t in steps), steps[:9])
         phases = [p[0].split(":")[0] for p in world.progress]
         self.assertEqual(sorted(set(phases) - {"Starting"}), ["Step %d of 5" % i for i in range(1, 6)], set(phases))
 

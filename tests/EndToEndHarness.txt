@@ -56,6 +56,39 @@ Crashed:
     Set mTestHooks = Nothing
 End Function
 
+' The progress window's own code, with a stand-in for its Word document.
+Public Function H_Window(ByVal hooks As Object) As String
+    H_Forget
+    Set mTestHooks = hooks
+    On Error GoTo Crashed
+    InitState
+    Set mProgressDoc = hooks.Window
+    mProgressTitle = "The title"
+    mProgressOpen = True
+    BuildProgressDocument
+    WriteProgress
+    hooks.Look
+    SetPhase 2, "Archiving the new emails", 200
+    SetStepNow "Making the email PDF"
+    hooks.Look
+    mChangedAt = DateAdd("s", -181, Now)
+    WriteProgress
+    hooks.Look
+    mPhaseDone = 50
+    SetStepNow "Saving attachment 1 of 2: a.txt"
+    hooks.Look
+    WriteProgress
+    H_Window = "OK"
+Finish:
+    mProgressOpen = False
+    Set mProgressDoc = Nothing
+    Set mTestHooks = Nothing
+    Exit Function
+Crashed:
+    H_Window = "CRASH " & Err.Description
+    Resume Finish
+End Function
+
 ' What a crash forgets: Outlook starts afresh, with nothing in memory.
 Private Sub H_Forget()
     On Error Resume Next

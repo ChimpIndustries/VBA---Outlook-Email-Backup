@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 
 import uno
 import unohelper
@@ -94,6 +95,8 @@ class World:
         self.header_only = set()               # EntryIDs of emails Outlook has only the header of
         self.progress = []                     # what the progress window showed: (phase, percent, line, step)
         self.fail_display = False              # True: bringing the progress window up to date fails
+        self.window, self.looks = None, []     # the progress window's document, and what it showed (see H_Window)
+        self.slow_convert = {}                 # subject -> how many seconds Word takes for it
         self.session = FakeSession(self, mailbox)
 
     # ----- operations and crashes
@@ -248,10 +251,139 @@ class Coll(Fake, XIndexAccess, XEnumerationAccess):
         return Enum([] if self.world.dead else self.items)
 
 
+# ---------------------------------------------------------------------- the progress window's document
+class Loose(Fake):
+    """Something in Word that only its looks matter of: keeps whatever is set on it, by its name.
+    (A stand-in cannot be handed to another one: the test has the program hand over its .Number.)"""
+    def __init__(self, world, doc):
+        super().__init__(world)
+        self.doc, self.values = doc, {}
+        doc.all.append(self)
+        self.number = len(doc.all) - 1
+
+    def hasMethod(self, name):
+        return name in ("Cell", "Rows", "MoveEnd", "Collapse")
+
+    def hasProperty(self, name):
+        return not self.hasMethod(name)
+
+    def invoke(self, name, params, out_index, out_values):
+        if name in ("MoveEnd", "Collapse"):
+            return (None, (), ())
+        return (self.values.setdefault((name,) + tuple(int(p) for p in params), Loose(self.world, self.doc)), (), ())
+
+    def getValue(self, name):
+        return self.number if name == "Number" else self.values.setdefault(name, Loose(self.world, self.doc))
+
+    def setValue(self, name, value):
+        self.doc.change(name)
+        self.values[name] = value
+
+
+class WindowText(Loose):
+    """The text of the document, or of one of its paragraphs (without its mark)."""
+    def setValue(self, name, value):
+        super().setValue(name, value)
+        if name == "Text" and self is self.doc.content:
+            self.doc.paragraphs = [WindowText(self.world, self.doc) for _ in value.split("\r")]
+            for paragraph, text in zip(self.doc.paragraphs, value.split("\r")):
+                paragraph.values["Text"] = text
+        elif name == "Text" and "\r" in value:
+            raise RuntimeError("a slot of the window got a second paragraph")
+
+    def getValue(self, name):
+        return self if name == "Range" else super().getValue(name)
+
+
+class WindowDoc(Fake):
+    """The Word document of the progress window: what the program uses of it.  As in Word,
+    nothing in it can be changed while it is protected."""
+    PROPS = ("Name", "Content", "ProtectionType", "Saved")
+    WRITABLE = ("Saved",)
+    METHODS = ("Paragraphs", "Bookmarks", "Tables", "Windows", "Unprotect", "Protect", "UndoClear")
+
+    def __init__(self, world):
+        super().__init__(world)
+        self.protected, self.saved, self.all = False, True, []
+        self.content = WindowText(world, self)
+        self.paragraphs, self.marks, self.changes = [], {}, []
+        self.table, self.window = Loose(world, self), Loose(world, self)
+
+    def change(self, what):
+        if what != "Caption":                      # (the title of the window is not in the document)
+            if self.protected:
+                raise RuntimeError("This method or property is not available because the document is a protected document.")
+            self.saved = False
+        self.changes.append(what)
+
+    def p_Name(self): return "Document1"
+    def p_Content(self): return self.content
+    def p_ProtectionType(self): return 3 if self.protected else -1
+    def p_Saved(self): return self.saved
+    def s_Saved(self, value): self.saved = bool(value)
+    def m_Paragraphs(self, i): return self.paragraphs[int(i) - 1]
+    def m_UndoClear(self): pass
+
+    def m_Windows(self, i): return self.window
+
+    def m_Unprotect(self):
+        self.protected = False
+
+    def m_Protect(self, kind):
+        if self.protected:
+            raise RuntimeError("the document is protected already")
+        self.protected = int(kind) == 3
+
+    def m_Tables(self, i=None):
+        return WindowTables(self.world, self) if i is None else self.table
+
+    def m_Bookmarks(self, name=None):
+        return WindowMarks(self.world, self) if name is None else self.marks[name]
+
+    def look(self):
+        """What a person sees: the title of the window, the text and colour of each slot, the bar in percent."""
+        seen = {name: (text.values["Text"], text.getValue("Font").values.get("Color")) for name, text in self.marks.items()}
+        seen["title"] = self.window.values.get("Caption")
+        seen["bar"] = self.table.values[("Cell", 1, 1)].values.get("PreferredWidth")
+        seen["changes"] = len(self.changes)
+        return seen
+
+
+class WindowMarks(Fake):
+    METHODS = ("Add",)
+
+    def __init__(self, world, doc):
+        super().__init__(world)
+        self.doc = doc
+
+    def m_Add(self, name, text):
+        self.doc.change("Bookmarks")
+        self.doc.marks[name] = self.doc.all[int(text)]
+
+
+class WindowTables(Fake):
+    METHODS = ("Add",)
+
+    def __init__(self, world, doc):
+        super().__init__(world)
+        self.doc = doc
+
+    def m_Add(self, where, rows, columns):
+        self.doc.change("Tables")
+        return self.doc.table
+
+
 # ---------------------------------------------------------------------- the hooks (mTestHooks)
 class Hooks(Fake):
-    PROPS = ("Session",)
-    METHODS = ("NewObject", "Ask", "Convert", "StopNow", "NativePath", "Shown")
+    PROPS = ("Session", "Window")
+    METHODS = ("NewObject", "Ask", "Convert", "StopNow", "NativePath", "Shown", "Look")
+
+    def p_Window(self):
+        self.world.window = WindowDoc(self.world)
+        return self.world.window
+
+    def m_Look(self):
+        self.world.looks.append(self.world.window.look())
 
     def m_Shown(self, phase, percent, line, step):
         if self.world.fail_display:
@@ -287,6 +419,7 @@ class Hooks(Fake):
         """Stands in for Word, Excel and PowerPoint: writes a small, valid PDF."""
         self.world.op("Convert %s (kind %d) %s" % (os.path.basename(str(dst)), int(kind), subject))
         self.world.convert_calls += 1
+        time.sleep(self.world.slow_convert.get(subject, 0))
         result = self.world.fail_convert.get((subject, int(kind)), self.world.fail_convert.get(subject))
         if result:
             return result

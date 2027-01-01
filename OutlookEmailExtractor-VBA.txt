@@ -83,12 +83,14 @@
 '  It is safe to stop at any time (close the progress window): everything
 '  archived so far is kept, and the next run carries on where it stopped.
 '
-'  IF NOTHING MOVES IN THE PROGRESS WINDOW FOR 10 MINUTES, Word or Excel is
-'  stuck on an email.  Look for a message from it behind your other windows
-'  (Alt+Tab).  If there is none, press Ctrl+Shift+Esc and end "Microsoft Word"
-'  (or "Microsoft Excel") under "Background processes": the run goes on by
-'  itself.  Or restart the PC and run the macro again.  Either way it goes
-'  around the step it was stuck on, and that email gets a simpler PDF.
+'  THE PROGRESS WINDOW SAYS "OK until 6:46 PM".  If it is later than that and
+'  nothing in it has changed, Word or Excel is stuck on an email.  Look for a
+'  message from it behind your other windows (Alt+Tab); if it asks to trust,
+'  update or connect to something, choose No.  If there is no message, press
+'  Ctrl+Shift+Esc and end "Microsoft Word" (or "Microsoft Excel") under
+'  "Background processes": the run goes on by itself.  Or restart the PC and
+'  run the macro again.  Either way it goes around the step it was stuck on,
+'  and that email gets a simpler PDF.
 '==============================================================================
 Option Explicit
 
@@ -273,6 +275,9 @@ Private Const MAPI_NOT_FOUND As Long = -2147221233   ' "An object could not be f
 Private Const SYNC_POLL_SECONDS As Long = 2          ' while Outlook fetches mail: how often the folders are counted,
 Private Const SYNC_QUIET_SECONDS As Long = 8         ' ... how long none may change for them to be up to date,
 Private Const MAX_SYNC_SECONDS As Long = 180         ' ... and the longest wait
+Private Const MIN_CHECK_SECONDS As Long = 120        ' a step takes "longer than usual" after twice the longest one like it
+Private Const FIRST_CHECK_SECONDS As Long = 180      ' so far, but never before the first of these (the second while
+Private Const MAX_CHECK_SECONDS As Long = 600        ' there are fewer than five to go by), and always after the third
 Private Const OL_HEADER_ONLY As Long = 0             ' DownloadState: Outlook has not fetched the email itself yet
 Private Const OL_FOLDER_JUNK As Long = 23
 Private Const OL_FOLDER_DELETED As Long = 3
@@ -494,6 +499,14 @@ Private mWhereText As String       ' the Outlook folder in hand
 Private mEmailText As String       ' the email in hand
 Private mStepText As String        ' the step in hand ("Making the email PDF"), and since when
 Private mStepAt As Date
+Private mStepTimer As Single       ' ... by Timer, to measure it
+Private mStepUsual As Double       ' how many seconds one like it usually takes (-1 = not known yet)
+Private mStepLimit As Double       ' after how many it takes longer than usual
+Private mStepTimes As Object       ' what is known of each kind of step (see EndStep)
+Private mMoreTime As Double        ' seconds more for the step in hand (a big file, say)
+Private mChangedAt As Date         ' when a step began, or how much is done changed
+Private mCheckIsLate As Boolean    ' the window says "longer than usual"
+Private mCaptionText As String     ' the window's title, as last set
 Private mLastWrite As Single       ' Timer when the window was last written
 Private mDisplayFailed As Boolean  ' a problem with the window was noted in this run
 Private mRateT(0 To 63) As Date    ' samples of (time, done) for the pace of the last minutes
@@ -1429,6 +1442,7 @@ Private Sub StageAttachmentPdf(txn As EmailTxn, ByVal k As Long, info As MailInf
                             mTxnAttName(k)
         Else
             pdfPath = src & ".pdf"
+            mMoreTime = FileSizeOf(src) / 1048576# * 6         ' (a big one may take longer: 6 seconds more for each MB)
             SetStepNow "Making a PDF copy of attachment " & k & " of " & info.AttCount & ": " & mTxnAttName(k)
             NoteStep txn, STEP_ATT_PDF & k
             Select Case ConvertWithRetry(kind, dummy, info, src, pdfPath, relFolder)
@@ -1445,6 +1459,7 @@ Private Sub StageAttachmentPdf(txn As EmailTxn, ByVal k As Long, info As MailInf
                 mTxnAttFailed(k) = True
                 AddProblem txn, "No PDF copy of attachment: " & mTxnAttName(k)
             End Select
+            mMoreTime = 0
         End If
     End Select
 End Sub
@@ -3437,7 +3452,7 @@ Private Sub SetPhase(ByVal stepNo As Long, ByVal name As String, ByVal total As 
     mPhaseStart = Now
     mPhaseDone = 0
     mPhaseTotal = total
-    mStepText = ""
+    BeginStep ""
     mRateAt = 0
     WriteProgress
 End Sub
@@ -3445,6 +3460,7 @@ End Sub
 ' How much of it is done.  Called often: it keeps Outlook responsive and, at
 ' most once a second, brings the window up to date.
 Private Sub PhaseDone(ByVal done As Long)
+    If done <> mPhaseDone Then mChangedAt = Now
     mPhaseDone = done
     If SecondsSince(mLastEvents) >= 0.1 Then
         DoEvents
@@ -3475,8 +3491,7 @@ End Sub
 ' The step in hand.  Shown at once unless the window was written a moment
 ' ago; then it shows with the next write.
 Private Sub SetStep(ByVal text As String)
-    mStepText = text
-    mStepAt = Now
+    BeginStep text
     If mProgressOpen And SecondsSince(mLastWrite) >= 0.4 Then WriteProgress
 End Sub
 
@@ -3484,10 +3499,123 @@ End Sub
 ' a file nothing here can change the window, so it has to show the right step
 ' (and since when) before that starts.
 Private Sub SetStepNow(ByVal text As String)
-    mStepText = text
-    mStepAt = Now
+    BeginStep text
     If mProgressOpen Or Not mTestHooks Is Nothing Then WriteProgress
 End Sub
+
+' The step in hand changes ("" = there is none).  Notes how long the last one
+' took, and looks up what is usual for the new one.  (Only for the window.)
+Private Sub BeginStep(ByVal text As String)
+    Dim kind As String, n As Double
+    On Error Resume Next
+    EndStep
+    mStepText = text
+    mStepAt = Now
+    mChangedAt = mStepAt
+    mStepTimer = Timer
+    kind = StepKind(text)
+    n = StepNumber(kind & "|count")
+    mStepUsual = -1
+    If n >= 3 Then mStepUsual = Exp(StepNumber(kind & "|log")) - 0.5
+    mStepLimit = StepLimit(n, StepNumber(kind & "|longest")) + mMoreTime
+End Sub
+
+' The step in hand is over: notes how long it took - how many there were of its
+' kind, the average of the logarithms (so that a few slow ones hardly change
+' what is usual), and the longest.
+Private Sub EndStep()
+    Dim kind As String, secs As Double, n As Double, avg As Double
+    If Len(mStepText) = 0 Then Exit Sub
+    secs = StepSeconds()
+    If StepIsLate() Then LogInfo "This took " & DurationText(secs) & ", longer than usual: " & mStepText
+    If secs > mStepLimit Then secs = mStepLimit               ' (an hour of standing still does not become usual)
+    kind = StepKind(mStepText)
+    n = StepNumber(kind & "|count") + 1
+    avg = StepNumber(kind & "|log")
+    avg = avg + (Log(secs + 0.5) - avg) / IIf(n < 30, n, 30)
+    DictPut mStepTimes, kind & "|count", n
+    DictPut mStepTimes, kind & "|log", avg
+    If secs > StepNumber(kind & "|longest") Then DictPut mStepTimes, kind & "|longest", secs
+End Sub
+
+Private Function StepNumber(ByVal key As String) As Double
+    If mStepTimes Is Nothing Then Set mStepTimes = NewDictionary(vbBinaryCompare)
+    If mStepTimes.Exists(key) Then StepNumber = CDbl(mStepTimes.Item(key))
+End Function
+
+' Steps of one kind are timed together: "Saving attachment 1 of 2: a.txt" and
+' "Saving attachment 3 of 3: b.txt", say.  PDF copies: each type of file by itself.
+Private Function StepKind(ByVal text As String) As String
+    Dim i As Long, ch As String
+    For i = 1 To 20                                           ' (up to the first number or colon)
+        ch = Mid$(text, i, 1)
+        If Len(ch) = 0 Or ch Like "[0-9:]" Then Exit For
+        StepKind = StepKind & ch
+    Next
+    If StepKind = "Making a PDF copy of" Then StepKind = StepKind & " " & AttachmentExtension(text)
+End Function
+
+' After how many seconds a step takes longer than usual (see MIN_CHECK_SECONDS).
+Private Function StepLimit(ByVal n As Double, ByVal longest As Double) As Double
+    StepLimit = 2 * longest
+    If n < 5 And StepLimit < FIRST_CHECK_SECONDS Then StepLimit = FIRST_CHECK_SECONDS
+    If StepLimit < MIN_CHECK_SECONDS Then StepLimit = MIN_CHECK_SECONDS
+    If StepLimit > MAX_CHECK_SECONDS Then StepLimit = MAX_CHECK_SECONDS
+End Function
+
+' The step in hand, when it began, and how long one like it usually takes.
+Private Function StepLines() As String
+    Dim secs As Double
+    If Len(mStepText) = 0 Then Exit Function
+    secs = StepSeconds()
+    StepLines = mStepText & vbVerticalTab & "Started at " & ClockTime(mStepAt, True)
+    If secs >= 5 Then StepLines = StepLines & "  -  " & DurationText(secs) & " so far"
+    If mStepUsual >= 0 Then StepLines = StepLines & "  -  usually takes about " & DurationText(IIf(mStepUsual < 1, 1, mStepUsual))
+End Function
+
+' How long the step in hand has taken so far.  (A Timer starts again every day.)
+Private Function StepSeconds() As Double
+    StepSeconds = DateDiff("s", mStepAt, Now)
+    If StepSeconds < 3600 Then StepSeconds = SecondsSince(mStepTimer)
+End Function
+
+' True if nothing has moved for longer than usual.  (That shows only while the
+' macro can change the window.  While Word or Excel works on a file, or Outlook
+' on an email, the macro stands still with it, and so would any timer of ours.
+' So the window says beforehand until when all is well: the PC's clock goes on.)
+Private Function StepIsLate() As Boolean
+    If Len(mStepText) > 0 Then StepIsLate = (DateDiff("s", mChangedAt, Now) > mStepLimit)
+End Function
+
+' Until when it is normal that nothing in the window changes: a full minute, as clocks show it.
+Private Function CheckTime() As Date
+    Dim t As Date
+    If Len(mStepText) > 0 Then t = DateAdd("s", CLng(mStepLimit), mChangedAt) Else t = DateAdd("s", FIRST_CHECK_SECONDS, Now)
+    t = DateAdd("n", 1, t)
+    CheckTime = t - TimeSerial(0, 0, Second(t))
+End Function
+
+Private Function OkUntilLine(ByVal late As Boolean) As String
+    If late Then
+        OkUntilLine = "TAKING LONGER THAN USUAL.  See below what to check."
+    Else
+        OkUntilLine = "OK until " & ClockTime(CheckTime()) & ".  If nothing here has changed by then, see below what to check."
+    End If
+End Function
+
+' A time of day the way this PC's own clock shows it: "6:46 PM" or "18:46".
+Private Function ClockTime(ByVal t As Date, Optional ByVal withSeconds As Boolean = False) As String
+    ClockTime = ClockText(t, withSeconds, InStr(FormatDateTime(TimeSerial(13, 0, 0), vbLongTime), "13") = 0)
+End Function
+
+Private Function ClockText(ByVal t As Date, ByVal withSeconds As Boolean, ByVal amPm As Boolean) As String
+    Dim h As Long
+    h = Hour(t)
+    If amPm Then h = (h + 11) Mod 12 + 1
+    ClockText = h & ":" & Pad2(Minute(t))
+    If withSeconds Then ClockText = ClockText & ":" & Pad2(Second(t))
+    If amPm Then ClockText = ClockText & IIf(Hour(t) < 12, " AM", " PM")
+End Function
 
 ' Remembers how far the run was at this moment, every five seconds or so, for
 ' the pace of the last minutes.
@@ -3538,7 +3666,7 @@ Private Function PercentOf(ByVal done As Long, ByVal total As Long) As Long
     End If
 End Function
 
-' The line under the bar: "42%  -  about 1 h 12 min left for this step (until about 15:42)  -  52 min so far"
+' The line under the bar: "42%  -  about 1 h 12 min left for this step (until about 3:42 PM)  -  52 min so far"
 Private Function EtaLine(ByVal done As Long, ByVal total As Long, ByVal secs As Double, ByVal rate As Double) As String
     Dim eta As Double, pct As Long, finish As Date
     pct = PercentOf(done, total)
@@ -3548,9 +3676,9 @@ Private Function EtaLine(ByVal done As Long, ByVal total As Long, ByVal secs As 
         finish = DateAdd("s", CLng(eta), Now)
         EtaLine = JoinText(EtaLine, "about " & DurationText(eta) & " left for this step", "  -  ")
         If eta < 20 * 3600# Then                              ' (#: 72,000 is too much for VBA's Integer)
-            EtaLine = EtaLine & " (until about " & FormatStamp(finish, "hh:nn") & ")"
+            EtaLine = EtaLine & " (until about " & ClockTime(finish) & ")"
         Else
-            EtaLine = EtaLine & " (until about " & FormatStamp(finish, "yyyy-mm-dd hh:nn") & ")"
+            EtaLine = EtaLine & " (until about " & IsoDate(finish) & ", " & ClockTime(finish) & ")"
         End If
     ElseIf total > 0 And done < total Then
         EtaLine = JoinText(EtaLine, "the time left shows after the first few", "  -  ")
@@ -3563,7 +3691,7 @@ End Function
 ' whatever goes wrong with it is noted once and never stops the backup.
 Private Sub WriteProgress()
     Dim done As Long, total As Long, secs As Double, phaseText As String, nowText As String, lineText As String
-    Dim errNum As Long, errText As String
+    Dim pct As Long, late As Boolean, checkText As String, errNum As Long, errText As String
 
     mLastWrite = Timer
     On Error GoTo Failed
@@ -3574,23 +3702,32 @@ Private Sub WriteProgress()
     phaseText = mPhase
     If Len(phaseText) = 0 Then phaseText = "Starting"
     If total > 0 Then phaseText = phaseText & "  -  " & Format$(done, "#,##0") & " of " & Format$(total, "#,##0") & " done"
-    nowText = mStepText
-    If Len(nowText) > 0 Then nowText = nowText & "  (since " & FormatStamp(mStepAt, "hh:nn:ss") & ")"
+    nowText = StepLines()
     If Len(mEmailText) > 0 Then nowText = JoinText(nowText, mEmailText, vbVerticalTab)
     If Len(mWhereText) > 0 Then nowText = JoinText(nowText, "in " & Replace(mWhereText, "\", " \ "), vbVerticalTab)
     If Len(nowText) = 0 Then nowText = " "
     lineText = EtaLine(done, total, secs, RecentRate(done))
-    If Not mTestHooks Is Nothing Then mTestHooks.Shown phaseText, PercentOf(done, total), lineText, nowText   ' (the automated tests)
+    pct = PercentOf(done, total)
+    late = StepIsLate()
+    checkText = OkUntilLine(late)
+    If Not mTestHooks Is Nothing Then mTestHooks.Shown phaseText, pct, lineText, nowText & vbVerticalTab & checkText   ' (the tests)
     If Not mProgressOpen Then Exit Sub
 
     If mProgressDoc.ProtectionType <> WD_NO_PROTECTION Then mProgressDoc.Unprotect
     SetSlot "Phase", phaseText
-    SetBar PercentOf(done, total)
+    SetBar pct
     SetSlot "Line", lineText
     SetSlot "Now", nowText
+    SetSlot "Check", checkText
+    If late <> mCheckIsLate Then
+        mProgressDoc.Bookmarks("Check").Range.Font.Color = IIf(late, RGB(192, 0, 0), RGB(56, 142, 60))
+        mCheckIsLate = late
+    End If
     mProgressDoc.UndoClear                                    ' (a run of days would fill Word's undo list)
     mProgressDoc.Protect WD_ALLOW_ONLY_READING                ' nothing to type in, so closing never asks to save
     mProgressDoc.Saved = True
+    SetCaption IIf(pct >= 0, pct & "% - ", "") & IIf(late, "LONGER THAN USUAL", "OK until " & ClockTime(CheckTime())) & _
+               " - " & APP_NAME
     Exit Sub
 Failed:
     errNum = Err.Number
@@ -3621,6 +3758,13 @@ Private Sub SetSlot(ByVal name As String, ByVal text As String)
     r.Text = text                                             ' (the range then spans the new text)
     mProgressDoc.Bookmarks.Add name, r
     DictPut mSlotText, name, text
+End Sub
+
+' The window's title: it shows in the taskbar too, when the window is behind others.
+Private Sub SetCaption(ByVal text As String)
+    If text = mCaptionText Then Exit Sub
+    mProgressDoc.Windows(1).Caption = text
+    mCaptionText = text
 End Sub
 
 ' The bar: a table of two cells, the first shaded, as wide as the percentage.
@@ -5421,6 +5565,8 @@ Private Sub InitState()
     mWhereText = ""
     mEmailText = ""
     mStepText = ""
+    Set mStepTimes = NewDictionary(vbBinaryCompare)
+    mMoreTime = 0
     mTotal = 0: mSeen = 0: mCopied = 0: mSuccess = 0: mPartial = 0: mOriginalOnly = 0
     mJobCount = 0: mNewCount = 0: mListing = False: mListed = False: mOtherIds = False
     mNotDownloaded = 0: mGone = 0: mOldest = 0
@@ -5551,7 +5697,7 @@ Private Sub FinishRun()
     If updateNow Then
         If Not mProgressOpen Then OpenProgressWindow APP_NAME & " - updating the portfolios"
         mWhereText = ""
-        mStepText = ""
+        BeginStep ""
         UpdatePortfolios                                      ' (and the .eml copies)
     Else
         mPortfolioNote = "not updated in this run; the next run brings them up to date"
@@ -5860,9 +6006,13 @@ Waiting:
     On Error GoTo WaitFailed
     startedAt = Now
     changedAt = Now
+    mMoreTime = 60                                            ' (it stops by itself after MAX_SYNC_SECONDS)
+    SetStep "Waiting until all new mail is there"
+    mMoreTime = 0
     Do
-        SetStep "Waiting until all new mail is there" & _
-                IIf(last > before, ": " & Format$(last - before, "#,##0") & " so far", "")
+        mStepText = "Waiting until all new mail is there" & _
+                    IIf(last > before, ": " & Format$(last - before, "#,##0") & " so far", "")
+        WriteProgress
         Pause SYNC_POLL_SECONDS
         If StopRequested() Then Exit Sub
         n = CountItems(startFolder, recurse, True)
@@ -6529,6 +6679,7 @@ Private Sub ProcessItem(ByVal it As Object, ByVal relFolder As String)
         Exit Sub
     End If
 
+    mMoreTime = 0
     SetStepNow "Reading the email"
     mEmailRef = Left$(IsoDateTime(d), 16) & ", in " & relFolder   ' (until its details are read)
     If CLng(GetProp(it, "DownloadState", 1)) = OL_HEADER_ONLY Then       ' READ-ONLY
@@ -6656,7 +6807,7 @@ Private Sub OpenProgressWindow(ByVal title As String)
         mProgressWord.Visible = True
         mProgressWord.WindowState = 0                         ' normal size
         mProgressWord.Width = 580
-        mProgressWord.Height = 400
+        mProgressWord.Height = 490
     End If
     mProgressOpen = True
     BuildProgressDocument
@@ -6669,8 +6820,9 @@ Failed:
 End Sub
 
 ' The window's layout, made once: title, what the run is doing, the bar, the
-' percentage and time left, the email in hand, and how to stop.  Each text
-' is a bookmark, so an update changes just that text and nothing flickers.
+' percentage and time left, the step and email in hand, until when all is well,
+' how to stop, and what to check.  Each text that changes is a bookmark, so an
+' update changes just that text and nothing flickers.
 Private Sub BuildProgressDocument()
     Dim doc As Object, r As Object, tbl As Object, names As Variant, paras As Variant, i As Long
 
@@ -6678,31 +6830,39 @@ Private Sub BuildProgressDocument()
     Set mSlotText = Nothing
     mBarReady = False
     mBarPct = -2
-    doc.Content.Text = mProgressTitle & vbCr & "Starting" & vbCr & " " & vbCr & " " & vbCr & " " & vbCr & _
-                       "Close this window to stop safely - everything archived so far is kept, and the next " & _
-                       "run carries on where this one stopped. Your mailbox is not changed." & vbCr & _
-                       "Has nothing moved for 10 minutes? Then Word or Excel is stuck on this email. Look for a " & _
-                       "message from it behind the other windows (Alt+Tab) and answer it. If there is none, press " & _
-                       "Ctrl+Shift+Esc and, under ""Background processes"" (not under ""Apps"" - that is this window), " & _
-                       "end Microsoft Word or Microsoft Excel. The backup then goes on by itself: this email gets a " & _
-                       "simpler PDF, and its exact .msg copy is kept as always."
-    names = Array("Phase", "Line", "Now")
-    paras = Array(2, 4, 5)
-    For i = 0 To 2
+    mCheckIsLate = False
+    mCaptionText = ""
+    doc.Content.Text = mProgressTitle & vbCr & "Starting" & vbCr & " " & vbCr & " " & vbCr & " " & vbCr & " " & vbCr & _
+                       "Is it past the time above, and nothing has changed?  Then check this:" & vbVerticalTab & _
+                       "1. Press Alt+Tab and look for a message from Word, Excel or Outlook behind the other windows. " & _
+                       "Answer it. If it asks to trust, update or connect to something, choose No." & vbVerticalTab & _
+                       "2. No message? Press Ctrl+Shift+Esc. Under ""Background processes"" (not under ""Apps"": that is " & _
+                       "this window) end Microsoft Word or Microsoft Excel. The backup goes on by itself: this email gets " & _
+                       "a simpler PDF, and its exact .msg copy is kept as always." & vbCr & _
+                       "Close this window to stop safely: everything archived so far is kept, and the next run carries on " & _
+                       "where this one stopped. Your mailbox is not changed."
+    names = Array("Phase", "Line", "Now", "Check")
+    paras = Array(2, 4, 5, 6)
+    For i = 0 To 3
         Set r = doc.Paragraphs(CLng(paras(i))).Range
         r.MoveEnd 1, -1                                       ' (not the paragraph mark)
         doc.Bookmarks.Add CStr(names(i)), r
     Next
+    doc.Content.ParagraphFormat.SpaceAfter = 5
     doc.Paragraphs(1).Range.Font.Bold = True
     doc.Paragraphs(1).Range.Font.Size = 12
     doc.Paragraphs(2).Range.Font.Bold = True
     doc.Paragraphs(2).Range.Font.Size = 11
     doc.Paragraphs(4).Range.Font.Size = 11
     doc.Paragraphs(5).SpaceBefore = 8
-    For i = 6 To 7
+    doc.Paragraphs(6).SpaceBefore = 8
+    doc.Paragraphs(6).Range.Font.Bold = True
+    doc.Paragraphs(6).Range.Font.Size = 11
+    doc.Paragraphs(6).Range.Font.Color = RGB(56, 142, 60)
+    For i = 7 To 8
         doc.Paragraphs(i).Range.Font.Size = 8
         doc.Paragraphs(i).Range.Font.Color = RGB(110, 110, 110)
-        doc.Paragraphs(i).SpaceBefore = IIf(i = 6, 12, 4)
+        doc.Paragraphs(i).SpaceBefore = IIf(i = 7, 2, 6)
     Next
 
     ' the bar goes in place of the empty paragraph 3

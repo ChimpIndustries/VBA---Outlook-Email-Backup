@@ -366,6 +366,48 @@ Private Sub T_Block6Logging()
     T_True "another time", Not SameFileStamp("x" & vbTab & "10" & vbTab & "2026-10-13 20:46:14", vbTab & "10" & vbTab & "2026-10-13 20:47:14")
     T_True "another size", Not SameFileStamp("x" & vbTab & "10" & vbTab & "2026-10-13 20:46:14", vbTab & "11" & vbTab & "2026-10-13 20:46:14")
     T_True "no date noted", Not SameFileStamp("x" & vbTab & "10" & vbTab, vbTab & "10" & vbTab & "2026-10-13 20:46:14")
+
+    ' the step in hand: how long one like it usually takes, and until when all is well
+    T_Eq "kind of step", StepKind("Saving attachment 1 of 2: a.txt"), StepKind("Saving attachment 2 of 9: b.pdf")
+    T_Eq "kind of step, pdf copy", StepKind("Making a PDF copy of attachment 1 of 2: My Sales.XLSX"), "Making a PDF copy of .xlsx"
+    T_Eq "kind of step, pdf copies of one type", StepKind("Making a PDF copy of attachment 1 of 2: a.doc"), StepKind("Making a PDF copy of attachment 2 of 2: b.doc")
+    T_True "kind of step, pdf copies of two types", StepKind("Making a PDF copy of attachment 1 of 2: a.doc") <> StepKind("Making a PDF copy of attachment 2 of 2: a.docx")
+    T_True "kinds of steps", StepKind("Starting Microsoft Word") <> StepKind("Starting Microsoft Excel")
+    T_Eq "limit at first", StepLimit(0, 0), 180
+    T_Eq "limit after a slow first one", StepLimit(1, 110), 220
+    T_Eq "limit later", StepLimit(20, 6), 120
+    T_Eq "limit after slow ones", StepLimit(20, 100), 200
+    T_Eq "limit at most", StepLimit(20, 500), 600
+    T_Eq "clock pm", ClockText(DateSerial(2026, 12, 31) + TimeSerial(18, 46, 5), False, True), "6:46 PM"
+    T_Eq "clock noon", ClockText(DateSerial(2026, 12, 31) + TimeSerial(12, 0, 5), True, True), "12:00:05 PM"
+    T_Eq "clock midnight", ClockText(DateSerial(2026, 12, 31) + TimeSerial(0, 3, 0), False, True), "12:03 AM"
+    T_Eq "clock am", ClockText(DateSerial(2026, 12, 31) + TimeSerial(11, 59, 59), False, True), "11:59 AM"
+    T_Eq "clock 24 hours", ClockText(DateSerial(2026, 12, 31) + TimeSerial(18, 46, 5), True, False), "18:46:05"
+    mStepText = "Making the email PDF"
+    mStepAt = DateAdd("s", -130, Now)
+    mStepTimer = Timer
+    mStepUsual = -1
+    mStepLimit = 120
+    mChangedAt = DateSerial(2026, 12, 31) + TimeSerial(23, 58, 29)
+    T_Eq "check time", FormatStamp(CheckTime(), "yyyy-mm-dd hh:nn:ss"), "2027-01-01 00:01:00"
+    mChangedAt = DateAdd("s", -100, Now)
+    T_Eq "check line", OkUntilLine(StepIsLate()), "OK until " & ClockTime(CheckTime()) & ".  If nothing here has changed by then, see below what to check."
+    T_Eq "step lines at first", StepLines(), "Making the email PDF" & vbVerticalTab & "Started at " & ClockTime(mStepAt, True)
+    mStepUsual = 0.4
+    mStepTimer = Timer - 130
+    T_Eq "step lines later", StepLines(), "Making the email PDF" & vbVerticalTab & "Started at " & ClockTime(mStepAt, True) & _
+         "  -  2 min so far  -  usually takes about 1 s"
+    mChangedAt = mStepAt
+    T_Eq "check line, late", OkUntilLine(StepIsLate()), "TAKING LONGER THAN USUAL.  See below what to check."
+    PhaseDone mPhaseDone + 1
+    T_True "not late once something moved", Not StepIsLate()
+    mStepAt = DateAdd("d", -2, Now)
+    T_Eq "a step of two days", CLng(StepSeconds() / 60), 2880
+    mStepText = ""
+    T_True "no step, never late", Not StepIsLate()
+    T_Eq "no step", StepLines(), ""
+    T_True "check time without a step", CheckTime() > Now + 179 / 86400 And CheckTime() < Now + 241 / 86400
+
     T_Eq "eta line", InStr(EtaLine(100, 200, 100, 0), "50%  -  about 1 min left for this step (until about "), 1
     T_True "eta line so far", Right$(EtaLine(100, 200, 100, 0), 12) = "1 min so far"
     T_Eq "eta line waiting", EtaLine(1, 200, 4, 0), "0%  -  the time left shows after the first few"

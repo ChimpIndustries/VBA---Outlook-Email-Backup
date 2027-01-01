@@ -67,7 +67,7 @@ Its macros have names of their own and it remembers its own folders, so it is ne
 ## Quick start
 
 1. Copy all of [`OutlookEmailExtractor-VBA.txt`](OutlookEmailExtractor-VBA.txt) and paste it into a new module in Outlook's VBA editor, as [above](#copy-and-paste-nothing-to-download).
-2. Run **ExportEmailsToBackup** (Alt+F8), choose a folder or a whole mailbox, choose the backup folder, and leave it running. The first run in a backup folder starts by checking Word, Excel, PowerPoint and the folder on *this* PC. A small progress window shows a bar with the percentage, the time left and what it is doing; close that window to stop safely. The message at the end says how many of your emails are in the backup, and why any are not.
+2. Run **ExportEmailsToBackup** (Alt+F8), choose a folder or a whole mailbox, choose the backup folder, and leave it running. The first run in a backup folder starts by checking Word, Excel, PowerPoint and the folder on *this* PC. A small progress window shows a bar with the percentage, the time left, what it is doing and when to check on it; close that window to stop safely. The message at the end says how many of your emails are in the backup, and why any are not.
 3. Open **`Email Archive.pdf`** (or **`Email Archive (EML).pdf`**) in Acrobat or Acrobat Reader.
 4. Run **ExportEmailsToBackup** again whenever you like. It asks one question, *Update as last time?*, adds what is new and brings both portfolios up to date. That is the whole routine: one macro, run regularly.
 
@@ -294,7 +294,12 @@ A small window of its own opens while a run is going (it is a Word window, becau
 - **which step** the run is at, and how much of it is done: *Step 2 of 5: Archiving the new emails – 34 of 120 done*;
 - a **progress bar** with the **percentage** of that step;
 - the **time left** for that step and when it should finish, worked out from the pace of the last few minutes. It appears after the first three emails, and gets better from there;
-- **what it is doing right now, and since when** – *Making the email PDF (since 11:08:12)* – with the email (date, sender, subject) and its Outlook folder.
+- **what it is doing right now** – *Making the email PDF* – when that started and how long it usually takes, with the email (date, sender, subject) and its Outlook folder;
+- **until when all is well**: *OK until 6:46 PM*. If it is later than that and nothing in the window has changed, go and check: see [If it gets stuck](#if-it-gets-stuck). The time is worked out from how long such steps took so far: twice the longest one, but at least 2 minutes and at most 10 (more for big files). It is in the window's title as well, so you see it in the taskbar.
+
+A step that took longer than usual is noted in `Logs\Events.log`, with its email.
+
+**A small box that says *Publishing…*** may come up now and then. That is Word or Excel turning a file into a PDF: "publishing" is Microsoft's word for it. **Nothing is put online**; the PDF goes into your backup folder. Leave the box alone, it goes away by itself. Do not click *Cancel* in it, as that stops the PDF.
 
 The five steps:
 
@@ -308,9 +313,9 @@ With `MAKE_EML_COPIES = False` there are only the first three. `SHOW_PROGRESS_WI
 
 ### If it gets stuck
 
-While Word, Excel or PowerPoint works on a file, a macro can only wait for it, and the window cannot change. Most files take a second or two, and a big workbook can take minutes. But now and then Word never comes back from an email. If nothing in the window has moved for **10 minutes**:
+While Word, Excel or PowerPoint works on a file, a macro can only wait for it, and the window cannot change: even a timer in it would stand still. That is why it says beforehand until when all is well. Most files take a second or two, and a big workbook can take minutes. But now and then Word never comes back from an email. If it is **past the time after *OK until*** and nothing in the window has changed:
 
-1. **Look for a message** from Word or Excel behind your other windows (Alt+Tab), and answer it. The run then goes on.
+1. **Look for a message** from Word, Excel or Outlook behind your other windows (Alt+Tab), and answer it. If it asks whether to trust, update or connect to something, choose **No**: the backup needs nothing from outside. The run then goes on.
 2. **No message?** Press **Ctrl+Shift+Esc** for the Task Manager. Under *Background processes* (not under *Apps*: that one is the progress window), right-click **Microsoft Word** (or **Microsoft Excel**, if the window says it is working on a workbook) and choose **End task**. The run goes on by itself with the next step.
 3. **Outlook itself does not react?** (While Word is stuck, Outlook may say that it *is waiting for another application to complete an OLE action*: click OK, and do step 2.) Close it, or simply **restart the PC**. Then run the macro again and choose *Yes* to *Update as last time?*
 
